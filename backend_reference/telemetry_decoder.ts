@@ -120,6 +120,9 @@ function readChunkHeader(reader: CompactReader): DecodedChunkHeader {
   }
 
   const chunkType = reader.readVarUint()
+  if (!Number.isInteger(chunkType) || chunkType < 0 || chunkType >= 5) {
+    throw new Error(`Unknown telemetry chunk type: ${chunkType}`)
+  }
   const tripId = reader.readString()
   const chunkId = reader.readString()
   const chunkIndex = reader.readVarUint()
@@ -212,6 +215,9 @@ export function decodeTelemetryChunk(bytes: Uint8Array): DecodedTelemetryChunk {
   for (let index = 0; index < eventCount; index++) {
     const id = reader.readString()
     const eventType = reader.readVarUint()
+    if (!Number.isInteger(eventType) || eventType < 0 || eventType >= 9) {
+      throw new Error(`Unknown telemetry event type: ${eventType}`)
+    }
     const eventStartedAtMillis = startedAtMillis + reader.readVarUint()
     const durationMillis = reader.readVarUint()
     const event: Record<string, unknown> = {

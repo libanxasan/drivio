@@ -1,4 +1,4 @@
-# Codemagic workflows for the driving_telemetry package and the Drivio example app.
+# Codemagic workflows for the driving_telemetry package, Convex backend, and example app.
 # Docs: https://docs.codemagic.io/yaml-basic-configuration/yaml-getting-started/
 #
 # Optional backend for the example app: create an environment variable group
@@ -10,7 +10,7 @@
 
 definitions:
   environment: &flutter_env
-    flutter: stable
+    flutter: 3.38.0
   scripts:
     - &example_dependencies
       name: Get example dependencies
@@ -18,13 +18,14 @@ definitions:
       script: flutter pub get
 
 workflows:
-  # Runs on every push and pull request: analyzer plus package and example tests.
+  # Runs on every push and pull request on Linux: Flutter package, example app, and Convex backend.
   tests:
-    name: Package and example tests
-    instance_type: mac_mini_m2
+    name: Package, example, and Convex tests
+    instance_type: linux_x2
     max_build_duration: 30
     environment:
       <<: *flutter_env
+      node: 22
     triggering:
       events:
         - push
@@ -37,14 +38,21 @@ workflows:
           flutter analyze --no-fatal-infos
           flutter test --reporter expanded
       - *example_dependencies
-      - name: Example tests
+      - name: Example analyze and tests
         working_directory: example
-        script: flutter test --reporter expanded
+        script: |
+          flutter analyze --no-fatal-infos
+          flutter test --reporter expanded
+      - name: Convex backend check and tests
+        script: |
+          npm ci
+          npm run check
+          npm test
 
   # Debug APK you can install directly on an Android phone. No signing needed.
   android-debug:
     name: Example app - Android debug APK
-    instance_type: mac_mini_m2
+    instance_type: linux_x2
     max_build_duration: 45
     environment:
       <<: *flutter_env

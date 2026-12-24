@@ -169,7 +169,7 @@ export const recent = query({
     const items = await ctx.db.query(table)
       .withIndex("by_stream_and_t", q => q.eq("stream", stream._id).gt("t", after)).take(limit);
     const gaps = [];
-    for (const status of ["open", "partial", "filled", "unrecoverable"] as const) {
+    for (const status of ["open", "partial", "filled", "incomplete", "unrecoverable"] as const) {
       gaps.push(...await ctx.db.query("streamGaps")
         .withIndex("by_stream_and_status", q => q.eq("stream", stream._id).eq("status", status)).collect());
     }

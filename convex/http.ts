@@ -130,6 +130,21 @@ http.route({
         throw new InvalidUpload("Invalid idempotency key");
       }
       const bytes = await readCompressedBody(request);
+      const quota = await ctx.runMutation(
+        internal.telemetry.checkAndRecordUploadQuota,
+        { owner: who.owner, byteLength: bytes.byteLength },
+      );
+      if (!quota.allowed) {
+        return Response.json(
+          { message: "Upload rate or byte quota exceeded" },
+          {
+            status: 429,
+            headers: {
+              "retry-after": String(Math.ceil(quota.retryAfterMs / 1000)),
+            },
+          },
+        );
+      }
       const inspection = await inspectUpload(tripId, chunk, bytes);
       if (!inspection.ok)
         return Response.json({ message: inspection.message }, { status: 422 });
