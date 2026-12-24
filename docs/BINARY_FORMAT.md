@@ -61,4 +61,10 @@ Optional fields include speed before, speed after, coordinates, effective speed 
 
 The final section starts with a one-byte presence flag. When present, it contains time range, distance, moving duration, speed statistics, longitudinal statistics, lateral statistics, yaw statistics, location-quality counts, and candidate-event counts.
 
+## Versioning and no-downgrade policy
+
+- `schemaVersion` is a monotonically increasing unsigned integer (currently `1`).
+- Decoders **must** reject unknown or future `schemaVersion` values and unknown `chunkType` / `eventType` enum indexes rather than silently truncating or downgrading payloads.
+- Once released, an existing schema version's wire layout is immutable: new required fields or changed quantization scales require bumping `schemaVersion` (and keeping backward-compatible read support in backend decoders for archived chunks).
+
 See `backend_reference/telemetry_decoder.ts` for a compatible TypeScript decoder.

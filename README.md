@@ -163,6 +163,10 @@ final backend = HttpTelemetryBackendClient(
   authorizationTokenProvider: () async {
     return supabase.auth.currentSession?.accessToken;
   },
+  refreshAuthorizationToken: () async {
+    final refreshed = await supabase.auth.refreshSession();
+    return refreshed.session?.accessToken;
+  },
 );
 
 final synchronizer = TelemetrySynchronizer(
@@ -179,10 +183,15 @@ final recorder = DrivingTelemetryRecorder(
   synchronizer: synchronizer,
 );
 
+// Non-fatal source and teardown errors arrive as data events (never stream errors).
+recorder.errors.listen((Object error) {
+  debugPrint('Telemetry warning: $error');
+});
+
 await recorder.synchronizePendingData();
 ```
 
-Failed chunks are retried with exponential backoff and jitter (`UploadRetryPolicy`, 30 s doubling to 1 h by default). A pass stops early after a network error, a timeout or an HTTP 429 or 503, instead of trying every queued chunk against a backend it cannot reach. `TelemetrySyncResult` reports `deferred`, `remaining` and `interrupted` counts.
+Failed chunks are retried with exponential backoff and jitter (`UploadRetryPolicy`, 30 s doubling to 1 h by default, up to `maximumAttempts: 20` and an optional `maximumAge`). A pass stops early after a network error, a timeout, HTTP 401 (after one token refresh retry when `refreshAuthorizationToken` is provided), 429, or 503, instead of trying every queued chunk against an unreachable or unauthorized backend. Permanent payload rejections (HTTP 400, 413, 422) and chunks that exhaust `UploadRetryPolicy` are marked `ChunkUploadStatus.rejected` so they stop blocking the queue. `TelemetrySyncResult` reports `attempted`, `uploaded`, `failed`, `rejected`, `deferred`, `remaining`, `cleanupFailed`, and `interrupted`.
 
 ### Scheduling uploads
 
@@ -218,7 +227,7 @@ Use `SqliteTelemetryStore` when uploads run in a background isolate. `FileTeleme
 
 ### Upload contract
 
-The default HTTP client sends the compressed payload as `application/octet-stream` with `content-encoding: gzip`.
+The default HTTP client sends the gzip-compressed payload as raw `application/octet-stream` bytes (without a `Content-Encoding: gzip` transport header, so proxies and servers do not transparently decompress the body before verifying `X-Checksum-Sha256`). Custom `additionalHeaders` cannot override `Authorization`, `Content-Type`, `Idempotency-Key`, or `X-*` telemetry headers. When an endpoint returns HTTP 401 and `refreshAuthorizationToken` is supplied, the client refreshes the token once and retries the same chunk.
 
 Headers:
 
@@ -236,15 +245,17 @@ X-Started-At-Ms
 X-Ended-At-Ms
 ```
 
-The backend should return a 2xx status for an accepted upload or a duplicate with the same checksum. For legacy endpoints, an empty HTTP 409 is still an acknowledgement. A 409 response with a body needs `alreadyExisted: true` and may include `accepted: true`. Other conflict responses leave the local chunk queued for retry.
+The backend should return a 2xx status for an accepted upload or a duplicate with the same checksum. For legacy endpoints, an empty HTTP 409 is still an acknowledgement. A 409 response with a body needs `alreadyExisted: true` and may include `accepted: true`. Other conflict responses leave the local chunk queued for retry until `UploadRetryPolicy` exhausts attempts or age, after which the chunk is marked `rejected`.
 
 `TelemetrySyncResult.cleanupFailed` counts acknowledged chunks whose local files could not be removed. These chunks remain uploaded in the manifest.
 
 The optional [Convex backend](docs/CONVEX_BACKEND.md) accepts this upload contract and adds trip location search and GPS replay. The guide includes local and cloud setup, authentication and a smoke test.
 
-## Local storage structure
+## Local storage, retention, and export
 
-`SqliteTelemetryStore` (recommended) stores everything in `driving_telemetry/telemetry.db`: a `trips` table and a `chunks` table holding chunk metadata, upload state and the compressed payload. Deleting an uploaded chunk clears its payload and keeps its row.
+`SqliteTelemetryStore` (recommended) stores everything in `driving_telemetry/telemetry.db`: a `trips` table and a `chunks` table holding chunk metadata, upload state and the compressed payload. Deleting an uploaded chunk clears its payload (`payloadDeleted: true`) and keeps its row.
+
+Use `TelemetryRetentionManager` to enforce local disk and age limits (`TelemetryRetentionPolicy`) without touching active trips, or call `store.deleteTrip(tripId)` / `store.deleteTripsForUser(userId)` for user-initiated deletion and sign-out cleanup. Use `exportTripArchive(store: store, tripId: tripId)` to bundle a trip's manifest and stored chunk payloads for diagnostics or GDPR export.
 
 `FileTelemetryStore` uses one directory per trip:
 
@@ -351,9 +362,18 @@ This does not calculate a speeding score.
 
 ## Vehicle-axis calibration
 
-Default device-axis assumptions are not reliable for every mounting position. A calibrated mapping should be supplied when possible:
+Default device-axis assumptions are not reliable for every mounting position. You can supply a known calibrated mapping statically, or derive one automatically from gravity (while stationary) and straight-line GPS acceleration using `AxisCalibrator`:
 
 ```dart
+final calibrator = AxisCalibrator();
+// Feed accelerometer (including gravity) samples while stationary and
+// user-acceleration + GPS samples during straight-line acceleration/braking:
+// calibrator.addGravitySample(accelerometerVector);
+// final result = calibrator.addDrivingSample(userAccel, location);
+// if (result != null) {
+//   recorder.updateAxisMapping(result.mapping);
+// }
+
 const mapping = VehicleAxisMapping(
   forward: SignedSensorAxis(SensorAxis.y, sign: -1),
   lateral: SignedSensorAxis(SensorAxis.x),
@@ -366,7 +386,16 @@ const configuration = TelemetryConfiguration(
 );
 ```
 
-Uncalibrated maneuver candidates receive lower confidence.
+Calling `recorder.updateAxisMapping(mapping)` updates both `MotionFrameAggregator` and `CandidateEventDetector` live without restarting the trip. Uncalibrated maneuver candidates receive lower confidence.
+
+## Background execution model
+
+DriVio intentionally splits background execution into two platform-native mechanisms instead of bundling a custom native background plugin:
+
+1. **Active trip recording:** `GeolocatorLocationSource(background: BackgroundLocationOptions(...))` uses Android's location foreground service (with persistent notification and wake lock) and iOS `UIBackgroundModes: location` (`allowsBackgroundLocationUpdates = true`, `pauseLocationUpdatesAutomatically = false`). Periodic checkpoints (`checkpointInterval`, default 30 s) and `AppLifecycleState.paused` checkpoints bound data loss if the OS terminates the process.
+2. **Deferred archive uploads:** `runBackgroundTelemetrySync` runs inside host-registered OS background tasks (`WorkManager` on Android, `BGTaskScheduler` on iOS) sharing `SqliteTelemetryStore` across isolates.
+
+Before shipping to production, validate background recording and upload handoff on physical Android (API 33+) and iOS devices across screen-off driving, Doze/App Standby, and low-battery states—especially iOS motion-sensor delivery while backgrounded.
 
 ## Android configuration
 

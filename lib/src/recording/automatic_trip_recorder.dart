@@ -50,9 +50,11 @@ class AutomaticTripRecorder {
   final _decisions = StreamController<DriveDecision>.broadcast();
   StreamSubscription<LocationSample>? _locations;
   StreamSubscription<RawMotionSample>? _motions;
+  StreamSubscription<bool>? _motionPauses;
   Timer? _ticker;
   Future<void> _tail = Future.value();
   bool _running = false;
+  bool _motionHeld = false;
 
   /// Decisions as they are acted on.
   Stream<DriveDecision> get decisions => _decisions.stream;
@@ -64,25 +66,71 @@ class AutomaticTripRecorder {
   Future<void> start() async {
     if (_running) return;
     _running = true;
-    _locations = _location.samples.listen(
-      (sample) => _apply(detector.onLocation(sample)),
-    );
-    _motions = _motion?.samples.listen(
-      (sample) => _apply(detector.onMotion(sample)),
-    );
-    await _location.start();
-    await _motion?.start();
-    _ticker = Timer.periodic(
-      tickInterval,
-      (_) => _apply(detector.onTick(_clock())),
-    );
+    var locationStarted = false;
+    try {
+      _locations = _location.samples.listen(
+        (sample) => _apply(detector.onLocation(sample)),
+      );
+      _motions = _motion?.samples.listen(
+        (sample) => _apply(detector.onMotion(sample)),
+      );
+      _motionPauses = recorder.motionPauseStates.listen(_onMotionPauseChanged);
+      await _location.start();
+      locationStarted = true;
+      if (_motion != null) {
+        await _motion.start();
+        _motionHeld = true;
+      }
+      _ticker = Timer.periodic(
+        tickInterval,
+        (_) => _apply(detector.onTick(_clock())),
+      );
+    } catch (_) {
+      _running = false;
+      _ticker?.cancel();
+      _ticker = null;
+      await _motionPauses?.cancel();
+      _motionPauses = null;
+      await _locations?.cancel();
+      _locations = null;
+      await _motions?.cancel();
+      _motions = null;
+      if (_motionHeld) {
+        _motionHeld = false;
+        await _motion?.stop();
+      }
+      if (locationStarted) {
+        await _location.stop();
+      }
+      rethrow;
+    }
+  }
+
+  void _onMotionPauseChanged(bool paused) {
+    final motion = _motion;
+    if (!_running || motion == null) return;
+    _tail = _tail.then((_) async {
+      if (!_running) return;
+      try {
+        if (paused && _motionHeld) {
+          _motionHeld = false;
+          await motion.stop();
+        } else if (!paused && !_motionHeld) {
+          await motion.start();
+          _motionHeld = true;
+        }
+      } catch (error) {
+        if (!_decisions.isClosed) _decisions.addError(error);
+      }
+    });
   }
 
   void _apply(DriveDecision? decision) {
     if (decision == null) return;
     _tail = _tail.then((_) async {
       try {
-        if (decision == DriveDecision.start && recorder.activeTripId == null) {
+        if (decision == DriveDecision.start) {
+          if (!_running || recorder.activeTripId != null) return;
           final owner = userId();
           if (owner == null) return;
           await recorder.startTrip(
@@ -99,16 +147,26 @@ class AutomaticTripRecorder {
     });
   }
 
-  /// Stops detection. A recording in progress keeps running until [stopRecording].
+  /// Stops detection. A recording in progress keeps running until stopped.
   Future<void> stop() async {
     if (!_running) return;
     _running = false;
     _ticker?.cancel();
+    _ticker = null;
+    await _motionPauses?.cancel();
+    _motionPauses = null;
     await _locations?.cancel();
+    _locations = null;
     await _motions?.cancel();
-    await _location.stop();
-    await _motion?.stop();
+    _motions = null;
+    // Wait for any queued start/stop/pause action before releasing leases so
+    // an in-flight startTrip cannot re-acquire sensors after stop returns.
     await _tail;
+    await _location.stop();
+    if (_motionHeld) {
+      _motionHeld = false;
+      await _motion?.stop();
+    }
   }
 
   /// Stops detection and ends any recording it started.

@@ -8,8 +8,12 @@ import 'package:path_provider/path_provider.dart';
 /// Anonymous sign-in on DriVio's Convex deployment (Convex Auth), over Convex's
 /// HTTP API so it also works in the background upload isolate.
 ///
-/// The refresh token is kept in a file in the app's support directory; access
-/// tokens are short lived and kept in memory. No personal data is involved.
+/// **Example-only storage note:** This example keeps the anonymous refresh
+/// token in a JSON file inside the app's support directory so it stays free of
+/// platform keychain plugins. Production apps with authenticated user accounts
+/// MUST store refresh tokens in platform-encrypted secure storage (for example
+/// `flutter_secure_storage` / Android Keystore / iOS Keychain) instead of a
+/// plaintext file.
 class ConvexSession {
   /// Creates a session for the deployment at [convexUrl].
   ConvexSession(
@@ -69,6 +73,13 @@ class ConvexSession {
     return _refreshing ??= _refresh().whenComplete(() => _refreshing = null);
   }
 
+  /// Forces an access-token refresh (for example after an HTTP 401 response).
+  Future<String?> forceRefreshToken() async {
+    _token = null;
+    _tokenExpiresAt = DateTime.fromMillisecondsSinceEpoch(0);
+    return _refreshing ??= _refresh().whenComplete(() => _refreshing = null);
+  }
+
   Future<String?> _refresh() async {
     final refreshToken = _refreshToken;
     if (refreshToken == null) return null;
@@ -102,8 +113,13 @@ class ConvexSession {
     _tokenExpiresAt = DateTime.fromMillisecondsSinceEpoch(
         (payload['exp'] as num).toInt() * 1000);
     final file = await _file();
-    await file.writeAsString(
-        jsonEncode({'userId': _userId, 'refreshToken': refreshToken}));
+    await file.parent.create(recursive: true);
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(
+      jsonEncode({'userId': _userId, 'refreshToken': refreshToken}),
+      flush: true,
+    );
+    await tmp.rename(file.path);
   }
 
   /// Calls a Convex mutation as the signed-in user.

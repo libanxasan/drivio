@@ -19,8 +19,10 @@ class TripController extends ChangeNotifier with WidgetsBindingObserver {
     List<RecoveredTrip> recovered = const <RecoveredTrip>[],
     this.onDispose,
     DateTime Function()? clock,
+    Future<bool> Function({bool locationSettings})? openSettings,
   })  : _recovered = recovered,
-        _clock = clock ?? DateTime.now;
+        _clock = clock ?? DateTime.now,
+        _openSettings = openSettings ?? GeolocatorLocationSource.openSettings;
 
   /// Recorder owned by this controller.
   final DrivingTelemetryRecorder recorder;
@@ -44,6 +46,7 @@ class TripController extends ChangeNotifier with WidgetsBindingObserver {
   final Future<void> Function()? onDispose;
 
   final DateTime Function() _clock;
+  final Future<bool> Function({bool locationSettings}) _openSettings;
   final List<StreamSubscription<Object?>> _subscriptions =
       <StreamSubscription<Object?>>[];
   Timer? _ticker;
@@ -56,6 +59,8 @@ class TripController extends ChangeNotifier with WidgetsBindingObserver {
   int _eventCount = 0;
   TelemetryTripResult? _lastTrip;
   String? _error;
+  String? _recorderError;
+  LocationSourceErrorKind? _locationErrorKind;
   List<TripManifest> _trips = const <TripManifest>[];
   int _pendingUploads = 0;
   TelemetrySyncResult? _lastSync;
@@ -72,17 +77,21 @@ class TripController extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> setAutomatic(bool enabled) async {
     final automatic = this.automatic;
     if (automatic == null) return;
+    _locationErrorKind = null;
     try {
       if (enabled) {
         await automatic.start();
       } else {
         await automatic.stop();
       }
+      _error = null;
     } catch (error) {
-      _error = switch (error) {
-        LocationSourceException(:final message) => message,
-        _ => 'Automatic recording could not start.',
-      };
+      if (error is LocationSourceException) {
+        _error = error.message;
+        _locationErrorKind = _classifyLocationError(error);
+      } else {
+        _error = 'Automatic recording could not start.';
+      }
     }
     _notify();
   }
@@ -126,6 +135,23 @@ class TripController extends ChangeNotifier with WidgetsBindingObserver {
   /// User-facing error from the last action.
   String? get error => _error;
 
+  /// Non-fatal runtime warning emitted by [recorder.errors].
+  String? get recorderError => _recorderError;
+
+  /// Whether the current error can be resolved in OS location or app settings.
+  bool get needsLocationSettings =>
+      _locationErrorKind == LocationSourceErrorKind.serviceDisabled ||
+      _locationErrorKind == LocationSourceErrorKind.permissionDeniedForever ||
+      _locationErrorKind == LocationSourceErrorKind.backgroundPermissionRequired;
+
+  /// Opens the relevant platform settings screen for the current location error.
+  Future<void> openLocationSettings() async {
+    await _openSettings(
+      locationSettings:
+          _locationErrorKind == LocationSourceErrorKind.serviceDisabled,
+    );
+  }
+
   /// Trips killed in an earlier session and closed at startup.
   List<RecoveredTrip> get recovered => _recovered;
 
@@ -162,7 +188,7 @@ class TripController extends ChangeNotifier with WidgetsBindingObserver {
         _eventCount++;
         _notify();
       }))
-      ..add(recorder.errors.listen((_) {}, onError: (Object _) {}));
+      ..add(recorder.errors.listen(_onRecorderError, onError: _onRecorderError));
     final scheduler = this.scheduler;
     if (scheduler != null) {
       _subscriptions.add(scheduler.results.listen(_onSync));
@@ -195,6 +221,33 @@ class TripController extends ChangeNotifier with WidgetsBindingObserver {
     _notify();
   }
 
+  void _onRecorderError(Object error) {
+    if (error is LocationSourceException) {
+      _locationErrorKind = _classifyLocationError(error);
+      _recorderError = error.message;
+    } else {
+      _recorderError = 'Telemetry warning: $error';
+    }
+    _notify();
+  }
+
+  static LocationSourceErrorKind _classifyLocationError(
+    LocationSourceException error,
+  ) {
+    if (error.kind != LocationSourceErrorKind.other) return error.kind;
+    final lower = error.message.toLowerCase();
+    if (lower.contains('disabled')) {
+      return LocationSourceErrorKind.serviceDisabled;
+    }
+    if (lower.contains('deniedforever')) {
+      return LocationSourceErrorKind.permissionDeniedForever;
+    }
+    if (lower.contains('always')) {
+      return LocationSourceErrorKind.backgroundPermissionRequired;
+    }
+    return LocationSourceErrorKind.other;
+  }
+
   void _onSync(TelemetrySyncResult result) {
     _lastSync = result;
     _lastSyncAt = _clock();
@@ -206,6 +259,7 @@ class TripController extends ChangeNotifier with WidgetsBindingObserver {
     if (isBusy) return;
     final saving = isRecording || canRetrySave;
     _error = null;
+    _locationErrorKind = null;
     try {
       if (saving) {
         _lastTrip = await recorder.stopTrip();
@@ -215,14 +269,18 @@ class TripController extends ChangeNotifier with WidgetsBindingObserver {
         _lastLocation = null;
         _fixCount = 0;
         _eventCount = 0;
+        _recorderError = null;
         await recorder.startTrip(userId: userId);
       }
     } catch (error) {
-      _error = switch (error) {
-        LocationSourceException(:final message) => message,
-        _ when saving => 'Trip save incomplete. Retry to finish saving.',
-        _ => 'Could not start the trip. Try again.',
-      };
+      if (error is LocationSourceException) {
+        _error = error.message;
+        _locationErrorKind = _classifyLocationError(error);
+      } else {
+        _error = saving
+            ? 'Trip save incomplete. Retry to finish saving.'
+            : 'Could not start the trip. Try again.';
+      }
       _notify();
     }
     await refreshTrips();
@@ -236,8 +294,8 @@ class TripController extends ChangeNotifier with WidgetsBindingObserver {
     _notify();
     try {
       _onSync(await scheduler.syncNow());
-    } catch (error) {
-      _error = 'Upload failed: $error';
+    } catch (_) {
+      _error = 'Upload failed. Check your connection and try again.';
     } finally {
       _syncing = false;
       _notify();
@@ -247,6 +305,12 @@ class TripController extends ChangeNotifier with WidgetsBindingObserver {
   /// Hides the recovered-trips notice.
   void dismissRecovered() {
     _recovered = const <RecoveredTrip>[];
+    _notify();
+  }
+
+  /// Hides the latest non-fatal recorder warning.
+  void dismissRecorderError() {
+    _recorderError = null;
     _notify();
   }
 

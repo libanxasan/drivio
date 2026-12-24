@@ -215,11 +215,72 @@ void main() {
         expect(decisions, [DriveDecision.start, DriveDecision.stop]);
         expect(recorder.isRecording, isFalse);
         expect(location.s.stops, 0, reason: 'detection keeps GPS running');
+        expect(
+          motion.s.stops,
+          1,
+          reason: 'stationary pause released the shared motion lease',
+        );
 
         await automatic.dispose();
-        expect((location.s.stops, motion.s.stops), (1, 1));
+        expect((location.s.stops, motion.s.stops), (1, 2));
         await recorder.dispose();
       },
     );
+
+    test('DriveDetector stays finite across thousands of samples and ignores NaN', () {
+      final detector = DriveDetector();
+      // Feed alternating huge and tiny accelerations to induce classic float cancellation drift.
+      for (var i = 0; i < 4000; i++) {
+        final mag = i % 100 == 0 ? 50.0 : 0.001;
+        detector.onMotion(shake(i * 40, mag));
+        expect(detector.motionRms.isNaN, isFalse);
+        expect(detector.motionRms, greaterThanOrEqualTo(0));
+      }
+      // Feed NaN sample -> ignored safely.
+      detector.onMotion(
+        const RawMotionSample(
+          timestampMicros: 200000 * 1000,
+          userAcceleration: Vector3Value(double.nan, 0, 0),
+          gyroscope: Vector3Value.zero,
+        ),
+      );
+      expect(detector.motionRms.isNaN, isFalse);
+    });
+
+    test('AutomaticTripRecorder rolls back location lease when motion.start fails', () async {
+      final temporary = await Directory.systemTemp.createTemp('auto_rollback_');
+      addTearDown(() => temporary.delete(recursive: true));
+      final location = _FakeLocation();
+      final motion = _FailingMotion();
+      final recorder = DrivingTelemetryRecorder(
+        store: FileTelemetryStore(rootDirectory: temporary),
+        locationSource: location,
+        motionSource: motion,
+      );
+      final automatic = AutomaticTripRecorder(
+        recorder: recorder,
+        location: location,
+        motion: motion,
+        userId: () => 'user-1',
+      );
+
+      await expectLater(automatic.start(), throwsStateError);
+      expect(automatic.isRunning, isFalse);
+      expect(location.s.starts, 1);
+      expect(location.s.stops, 1);
+
+      await automatic.dispose();
+      await recorder.dispose();
+    });
   });
+}
+
+class _FailingMotion implements MotionSource {
+  final controller = StreamController<RawMotionSample>.broadcast();
+  @override
+  Stream<RawMotionSample> get samples => controller.stream;
+  @override
+  Future<void> start() async => throw StateError('motion failed');
+  @override
+  Future<void> stop() async {}
 }

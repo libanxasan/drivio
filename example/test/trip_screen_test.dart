@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _LocationSource implements LocationSource {
   Completer<void>? permission;
+  Object? startError;
   final controller = StreamController<LocationSample>.broadcast();
   int startCount = 0;
 
@@ -18,6 +19,7 @@ class _LocationSource implements LocationSource {
   Future<void> start() async {
     startCount++;
     await permission?.future;
+    if (startError != null) throw startError!;
   }
 
   @override
@@ -246,24 +248,80 @@ class _MemoryStore implements TelemetryStore {
       );
 
   @override
-  Future<void> deleteChunkFile(String tripId, String chunkId) async =>
-      _payloads.remove(chunkId);
+  Future<void> markRejected(
+    String tripId,
+    String chunkId,
+    String error,
+  ) async =>
+      _update(
+        tripId,
+        chunkId,
+        (chunk) => chunk.copyWith(
+          uploadStatus: ChunkUploadStatus.rejected,
+          retryCount: chunk.retryCount + 1,
+          lastError: error,
+        ),
+      );
+
+  @override
+  Future<void> deleteChunkFile(String tripId, String chunkId) async {
+    _payloads.remove(chunkId);
+    final trip = _trips[tripId];
+    if (trip == null) return;
+    _trips[tripId] = trip.copyWith(
+      chunks: <StoredTelemetryChunk>[
+        for (final chunk in trip.chunks)
+          chunk.chunkId == chunkId
+              ? chunk.copyWith(payloadDeleted: true)
+              : chunk,
+      ],
+    );
+  }
+
+  @override
+  Future<void> deleteTrip(String tripId) async {
+    final removed = _trips.remove(tripId);
+    if (removed == null) return;
+    for (final chunk in removed.chunks) {
+      _payloads.remove(chunk.chunkId);
+    }
+  }
+
+  @override
+  Future<int> deleteTripsForUser(String userId) async {
+    final ids = _trips.values
+        .where((trip) => trip.userId == userId)
+        .map((trip) => trip.tripId)
+        .toList();
+    for (final id in ids) {
+      await deleteTrip(id);
+    }
+    return ids.length;
+  }
 
   @override
   Future<int> pendingChunkCount(String tripId) async => _trips[tripId]!
       .chunks
-      .where((chunk) => chunk.uploadStatus != ChunkUploadStatus.uploaded)
+      .where(
+        (chunk) =>
+            chunk.uploadStatus != ChunkUploadStatus.uploaded &&
+            chunk.uploadStatus != ChunkUploadStatus.rejected,
+      )
       .length;
 }
 
 class _Backend implements TelemetryBackendClient {
   int uploads = 0;
+  bool fail = false;
 
   @override
   Future<TelemetryUploadReceipt> uploadChunk({
     required PendingTelemetryChunk pending,
     required Uint8List compressedBytes,
   }) async {
+    if (fail) {
+      throw const TelemetryUploadException(statusCode: 503, message: 'offline');
+    }
     uploads++;
     return const TelemetryUploadReceipt(accepted: true, alreadyExisted: false);
   }
@@ -287,12 +345,17 @@ class _Harness {
       store: store,
       userId: 'user-1',
       recovered: recovered,
+      openSettings: ({bool locationSettings = false}) async {
+        settingsCalls.add(locationSettings);
+        return true;
+      },
       scheduler: backend == null
           ? null
           : TelemetrySyncScheduler(
               synchronizer: TelemetrySynchronizer(
                 store: store,
                 backend: backend,
+                retryPolicy: UploadRetryPolicy.immediate,
               ),
               interval: const Duration(hours: 1),
             ),
@@ -301,6 +364,7 @@ class _Harness {
 
   final store = _MemoryStore();
   final location = _LocationSource();
+  final settingsCalls = <bool>[];
   late final DrivingTelemetryRecorder recorder;
   late final TripController controller;
 
@@ -453,7 +517,7 @@ void main() {
   });
 
   testWidgets('uploads saved chunks on demand', (tester) async {
-    final backend = _Backend();
+    final backend = _Backend()..fail = true;
     final harness = _Harness(backend: backend);
     await harness.pump(tester);
     expect(find.text('Upload now'), findsOneWidget);
@@ -464,12 +528,68 @@ void main() {
     await tester.pump();
     await tester.tap(_action);
     await _settle(tester);
+    expect(backend.uploads, 0);
 
+    backend.fail = false;
+    await tester.ensureVisible(find.text('Upload now'));
+    await tester.pump();
     await tester.tap(find.text('Upload now'));
     await _settle(tester);
     expect(backend.uploads, greaterThan(0));
     expect(find.text('All uploaded'), findsOneWidget);
     expect(find.textContaining('uploaded at'), findsOneWidget);
+
+    await harness.tearDown(tester);
+  });
+
+  testWidgets('surfaces recorder runtime warnings and allows dismissing them',
+      (tester) async {
+    final harness = _Harness();
+    await harness.pump(tester);
+
+    await tester.tap(_action);
+    await _settle(tester);
+    harness.location.controller.addError(StateError('GPS signal lost'));
+    await _settle(tester);
+
+    expect(find.text('Recorder warning'), findsOneWidget);
+    expect(find.textContaining('GPS signal lost'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Dismiss warning'));
+    await tester.pump();
+    expect(find.text('Recorder warning'), findsNothing);
+
+    await harness.tearDown(tester);
+  });
+
+  testWidgets('offers Open settings for permanently denied location permission',
+      (tester) async {
+    final harness = _Harness();
+    harness.location.startError = const LocationSourceException(
+      'Location permission is not available: deniedForever.',
+      kind: LocationSourceErrorKind.permissionDeniedForever,
+    );
+    await harness.pump(tester);
+
+    await tester.tap(_action);
+    await _settle(tester);
+
+    expect(find.textContaining('deniedForever'), findsOneWidget);
+    expect(find.text('Open settings'), findsOneWidget);
+
+    await tester.tap(find.text('Open settings'));
+    await tester.pump();
+    expect(harness.settingsCalls, [false]);
+
+    harness.location.startError = const LocationSourceException(
+      'Location services are disabled.',
+      kind: LocationSourceErrorKind.serviceDisabled,
+    );
+    await tester.tap(_action);
+    await _settle(tester);
+    await tester.tap(find.text('Open settings'));
+    await tester.pump();
+    expect(harness.settingsCalls, [false, true]);
 
     await harness.tearDown(tester);
   });

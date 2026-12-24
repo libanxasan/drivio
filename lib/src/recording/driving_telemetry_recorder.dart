@@ -120,6 +120,8 @@ class DrivingTelemetryRecorder {
       StreamController<Object>.broadcast();
   final StreamController<TelemetryRecorderState> _stateController =
       StreamController<TelemetryRecorderState>.broadcast();
+  final StreamController<bool> _motionPauseController =
+      StreamController<bool>.broadcast();
 
   StreamSubscription<RawMotionSample>? _motionSubscription;
   StreamSubscription<LocationSample>? _locationSubscription;
@@ -150,6 +152,9 @@ class DrivingTelemetryRecorder {
   int _chunkIndex = 0;
   int _motionFrameCount = 0;
   int _eventCount = 0;
+  int _outOfOrderSampleCount = 0;
+  int? _lastLocationTimestampMillis;
+  int? _lastMotionTimestampMicros;
   double _rawGpsDistanceMeters = 0;
   LocationSample? _previousValidLocation;
 
@@ -171,6 +176,14 @@ class DrivingTelemetryRecorder {
   /// Whether motion sensors are paused because the vehicle is stationary.
   bool get isMotionPaused => _motionPaused;
 
+  /// Emits `true` when motion sensors pause for stationary battery saving and
+  /// `false` when they resume or the trip ends.
+  Stream<bool> get motionPauseStates => _motionPauseController.stream;
+
+  /// Count of arriving location or motion samples whose timestamps regressed
+  /// during the current trip.
+  int get outOfOrderSampleCount => _outOfOrderSampleCount;
+
   /// Trip identifier while a trip is starting, recording, or stopping.
   String? get activeTripId =>
       _state == TelemetryRecorderState.idle ? null : _tripId;
@@ -183,8 +196,15 @@ class DrivingTelemetryRecorder {
   /// Useful to stream them live; they are also stored in continuous chunks.
   Stream<MotionFrame> get motionFrames => _frameController.stream;
 
-  /// Non-fatal recorder diagnostics and source stream errors.
+  /// Non-fatal recorder diagnostics and source stream errors (delivered as data events).
   Stream<Object> get errors => _errorController.stream;
+
+  /// Replaces the active device-to-vehicle axis mapping (for example after
+  /// [AxisCalibrator] finishes calibrating a mounted phone).
+  void updateAxisMapping(VehicleAxisMapping mapping) {
+    _motionAggregator.updateAxisMapping(mapping);
+    _detector.updateAxisMapping(mapping);
+  }
 
   /// Starts a telemetry trip.
   Future<String> startTrip({
@@ -280,6 +300,13 @@ class DrivingTelemetryRecorder {
       } catch (error) {
         _reportError(error);
       }
+    }
+    final wasPaused = _motionPaused;
+    _motionPaused = false;
+    _motionPausedAt = null;
+    _stationarySinceMillis = null;
+    if (wasPaused && !_motionPauseController.isClosed) {
+      _motionPauseController.add(false);
     }
     try {
       await motionSource.stop();
@@ -435,6 +462,7 @@ class DrivingTelemetryRecorder {
       'locationSampleCount': _completeLocationTrace.length,
       'motionFrameCount': _motionFrameCount,
       'eventCount': _eventCount,
+      'outOfOrderSampleCount': _outOfOrderSampleCount,
       'osrmMatchedDistanceMeters': save.route?.totalDistanceMeters,
       'osrmMatchConfidence': save.route?.weightedConfidence,
       'routeProcessingError': save.routeError,
@@ -481,6 +509,7 @@ class DrivingTelemetryRecorder {
       eventCount: _eventCount,
       chunkCount: manifest.chunks.length,
       pendingUploadCount: pending,
+      outOfOrderSampleCount: _outOfOrderSampleCount,
       osrmMatch: save.route,
       routeProcessingError: save.routeError,
     );
@@ -497,6 +526,12 @@ class DrivingTelemetryRecorder {
 
   void _handleMotion(RawMotionSample sample) {
     if (!isRecording) return;
+    final previousMicros = _lastMotionTimestampMicros;
+    if (previousMicros != null && sample.timestampMicros < previousMicros) {
+      _outOfOrderSampleCount++;
+    } else {
+      _lastMotionTimestampMicros = sample.timestampMicros;
+    }
     _motionRing.add(sample);
     for (final capture in _activeEvidence) {
       if (sample.timestampMicros ~/ 1000 <= capture.captureUntilMillis) {
@@ -516,6 +551,12 @@ class DrivingTelemetryRecorder {
 
   void _handleLocation(LocationSample sample) {
     if (!isRecording) return;
+    final previousMillis = _lastLocationTimestampMillis;
+    if (previousMillis != null && sample.timestampMillis < previousMillis) {
+      _outOfOrderSampleCount++;
+    } else {
+      _lastLocationTimestampMillis = sample.timestampMillis;
+    }
     _locationRing.add(sample);
     for (final capture in _activeEvidence) {
       if (sample.timestampMillis <= capture.captureUntilMillis) {
@@ -568,6 +609,15 @@ class DrivingTelemetryRecorder {
 
   static const double _resumeDistanceMeters = 50;
 
+  // Approximate uncompressed DTL1 record sizes used to flush chunks before
+  // they exceed chunkMaximumEstimatedBytes:
+  // - LocationSample: 9 varints + 1 mock flag (~28-40 B depending on deltas).
+  // - MotionFrame: start/duration + 6 × 6-field axis stats + stability/flag (~150-185 B).
+  // - TelemetryEventCandidate: id + type/timing/stats + optional fields (~100-140 B).
+  static const int _estimatedBytesPerLocation = 36;
+  static const int _estimatedBytesPerMotionFrame = 170;
+  static const int _estimatedBytesPerEvent = 120;
+
   void _setMotionPaused(bool paused, LocationSample at) {
     _motionPaused = paused;
     _motionPausedAt = paused ? at : null;
@@ -575,6 +625,9 @@ class DrivingTelemetryRecorder {
     if (paused) {
       final frame = _motionAggregator.flush();
       if (frame != null) _registerFrame(frame);
+    }
+    if (!_motionPauseController.isClosed) {
+      _motionPauseController.add(paused);
     }
     _motionToggle = _motionToggle.then((_) async {
       if (!isRecording) return;
@@ -648,6 +701,11 @@ class DrivingTelemetryRecorder {
     EventEvidenceCapture capture, {
     int? actualEndedAtMillis,
   }) {
+    final locations = List<LocationSample>.from(capture.locationSamples)
+      ..sort((a, b) => a.timestampMillis.compareTo(b.timestampMillis));
+    final motionSamples = List<RawMotionSample>.from(capture.motionSamples)
+      ..sort((a, b) => a.timestampMicros.compareTo(b.timestampMicros));
+
     // The chunk start must not exceed any captured sample timestamp, or the
     // delta encoding would fail. GPS fixes can carry timestamps earlier than
     // the nominal evidence window, for example a cached first fix.
@@ -656,11 +714,11 @@ class DrivingTelemetryRecorder {
       capture.event.startedAtMillis -
           configuration.eventEvidenceBefore.inMilliseconds,
     );
-    for (final sample in capture.locationSamples) {
-      start = math.min(start, sample.timestampMillis);
+    if (locations.isNotEmpty) {
+      start = math.min(start, locations.first.timestampMillis);
     }
-    for (final sample in capture.motionSamples) {
-      start = math.min(start, sample.timestampMicros ~/ 1000);
+    if (motionSamples.isNotEmpty) {
+      start = math.min(start, motionSamples.first.timestampMicros ~/ 1000);
     }
 
     final chunk = TelemetryChunk(
@@ -674,9 +732,8 @@ class DrivingTelemetryRecorder {
         capture.event.endedAtMillis,
         actualEndedAtMillis ?? capture.captureUntilMillis,
       ),
-      locations: List<LocationSample>.unmodifiable(capture.locationSamples),
-      rawMotionSamples:
-          List<RawMotionSample>.unmodifiable(capture.motionSamples),
+      locations: List<LocationSample>.unmodifiable(locations),
+      rawMotionSamples: List<RawMotionSample>.unmodifiable(motionSamples),
       events: <TelemetryEventCandidate>[capture.event],
     );
     _enqueueWrite(chunk);
@@ -700,9 +757,10 @@ class DrivingTelemetryRecorder {
     final start = _chunkStartedAtMillis ?? timestampMillis;
     final durationReached = timestampMillis - start >=
         configuration.chunkMaximumDuration.inMilliseconds;
-    final estimatedBytes = _continuousLocations.length * 36 +
-        _continuousFrames.length * 170 +
-        _continuousEvents.length * 120;
+    final estimatedBytes =
+        _continuousLocations.length * _estimatedBytesPerLocation +
+            _continuousFrames.length * _estimatedBytesPerMotionFrame +
+            _continuousEvents.length * _estimatedBytesPerEvent;
     if (durationReached ||
         estimatedBytes >= configuration.chunkMaximumEstimatedBytes) {
       _enqueueContinuousFlush(
@@ -723,7 +781,11 @@ class DrivingTelemetryRecorder {
       return;
     }
 
-    final locations = List<LocationSample>.from(_continuousLocations);
+    // Sort locations by timestamp so out-of-order fixes preserve their true
+    // timestamps instead of being clamped to the preceding fix during delta
+    // encoding. Out-of-order occurrences are recorded in outOfOrderSampleCount.
+    final locations = List<LocationSample>.from(_continuousLocations)
+      ..sort((a, b) => a.timestampMillis.compareTo(b.timestampMillis));
     final frames = List<MotionFrame>.from(_continuousFrames);
     final events = List<TelemetryEventCandidate>.from(_continuousEvents);
     _continuousLocations.clear();
@@ -824,9 +886,7 @@ class DrivingTelemetryRecorder {
   double _radians(double degrees) => degrees * math.pi / 180;
 
   void _handleSourceError(Object error, StackTrace stackTrace) {
-    if (!_errorController.isClosed) {
-      _errorController.addError(error, stackTrace);
-    }
+    _reportError(error);
   }
 
   void _resetRuntimeBuffers() {
@@ -843,6 +903,9 @@ class DrivingTelemetryRecorder {
     _chunkIndex = 0;
     _motionFrameCount = 0;
     _eventCount = 0;
+    _outOfOrderSampleCount = 0;
+    _lastLocationTimestampMillis = null;
+    _lastMotionTimestampMicros = null;
     _rawGpsDistanceMeters = 0;
     _previousValidLocation = null;
     _motionPaused = false;
@@ -899,6 +962,7 @@ class DrivingTelemetryRecorder {
       _eventController.close(),
       _frameController.close(),
       _errorController.close(),
+      _motionPauseController.close(),
     ]);
   }
 }

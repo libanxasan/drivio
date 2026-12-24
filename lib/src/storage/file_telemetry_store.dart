@@ -55,6 +55,10 @@ class FileTelemetryStore implements TelemetryStore {
     Map<String, Object?> metadata = const <String, Object?>{},
   }) {
     return _mutex.protect(() async {
+      final manifestFile = _manifestFile(tripId);
+      if (await manifestFile.exists()) {
+        throw StateError('Telemetry trip already exists: $tripId.');
+      }
       final directory = _tripDirectory(tripId);
       await directory.create(recursive: true);
       await Directory('${directory.path}/chunks').create(recursive: true);
@@ -131,6 +135,16 @@ class FileTelemetryStore implements TelemetryStore {
     // Compression already ran outside the lock, so other store operations
     // are not blocked while a large chunk is compressed.
     return _mutex.protect(() async {
+      final manifest = await _readManifestUnlocked(tripId);
+      final colliding = manifest.chunks.any(
+        (value) => value.chunkIndex == chunkIndex && value.chunkId != chunkId,
+      );
+      if (colliding) {
+        throw StateError(
+          'Chunk index $chunkIndex is already used in trip $tripId.',
+        );
+      }
+
       final compressed = payload.bytes;
       final checksum = payload.checksumSha256;
       final relativePath = 'trips/$tripId/chunks/$chunkId.$extension';
@@ -152,7 +166,6 @@ class FileTelemetryStore implements TelemetryStore {
         uploadStatus: ChunkUploadStatus.pending,
       );
 
-      final manifest = await _readManifestUnlocked(tripId);
       final chunks = <StoredTelemetryChunk>[
         ...manifest.chunks.where((value) => value.chunkId != chunkId),
         stored,
@@ -220,6 +233,7 @@ class FileTelemetryStore implements TelemetryStore {
           if (chunk.uploadStatus == ChunkUploadStatus.pending ||
               chunk.uploadStatus == ChunkUploadStatus.failed ||
               chunk.uploadStatus == ChunkUploadStatus.uploading) {
+            if (chunk.payloadDeleted) continue;
             final file = File('${_requiredRoot.path}/${chunk.relativePath}');
             if (!await file.exists()) continue;
             pending.add(
@@ -287,6 +301,20 @@ class FileTelemetryStore implements TelemetryStore {
     );
   }
 
+  @override
+  Future<void> markRejected(String tripId, String chunkId, String error) {
+    return _updateChunk(
+      tripId,
+      chunkId,
+      (value) => value.copyWith(
+        uploadStatus: ChunkUploadStatus.rejected,
+        retryCount: value.retryCount + 1,
+        lastError: error,
+        lastAttemptAtMillis: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
+
   Future<void> _updateChunk(
     String tripId,
     String chunkId,
@@ -298,7 +326,10 @@ class FileTelemetryStore implements TelemetryStore {
           manifest.chunks.indexWhere((chunk) => chunk.chunkId == chunkId);
       if (index < 0) return;
       final current = manifest.chunks[index];
-      if (current.uploadStatus == ChunkUploadStatus.uploaded) return;
+      if (current.uploadStatus == ChunkUploadStatus.uploaded ||
+          current.uploadStatus == ChunkUploadStatus.rejected) {
+        return;
+      }
 
       final chunks = [...manifest.chunks];
       chunks[index] = update(current);
@@ -310,11 +341,47 @@ class FileTelemetryStore implements TelemetryStore {
   Future<void> deleteChunkFile(String tripId, String chunkId) {
     return _mutex.protect(() async {
       final manifest = await _readManifestUnlocked(tripId);
-      final matching =
-          manifest.chunks.where((value) => value.chunkId == chunkId);
-      if (matching.isEmpty) return;
-      final file = File('${_requiredRoot.path}/${matching.first.relativePath}');
+      final index =
+          manifest.chunks.indexWhere((value) => value.chunkId == chunkId);
+      if (index < 0) return;
+      final current = manifest.chunks[index];
+      final file = File('${_requiredRoot.path}/${current.relativePath}');
       if (await file.exists()) await file.delete();
+      if (!current.payloadDeleted) {
+        final chunks = [...manifest.chunks];
+        chunks[index] = current.copyWith(payloadDeleted: true);
+        await _writeManifest(manifest.copyWith(chunks: chunks));
+      }
+    });
+  }
+
+  @override
+  Future<void> deleteTrip(String tripId) {
+    return _mutex.protect(() async {
+      final directory = _tripDirectory(tripId);
+      if (await directory.exists()) {
+        await directory.delete(recursive: true);
+      }
+    });
+  }
+
+  @override
+  Future<int> deleteTripsForUser(String userId) {
+    return _mutex.protect(() async {
+      final trips = Directory('${_requiredRoot.path}/trips');
+      if (!await trips.exists()) return 0;
+      var deleted = 0;
+      await for (final entity in trips.list()) {
+        if (entity is! Directory) continue;
+        final manifestFile = File('${entity.path}/manifest.json');
+        if (!await manifestFile.exists()) continue;
+        final manifest = await _readManifestFile(manifestFile);
+        if (manifest.userId == userId) {
+          await entity.delete(recursive: true);
+          deleted++;
+        }
+      }
+      return deleted;
     });
   }
 
@@ -322,7 +389,8 @@ class FileTelemetryStore implements TelemetryStore {
   Future<int> pendingChunkCount(String tripId) async {
     final manifest = await readManifest(tripId);
     return manifest.chunks.where((value) {
-      return value.uploadStatus != ChunkUploadStatus.uploaded;
+      return value.uploadStatus != ChunkUploadStatus.uploaded &&
+          value.uploadStatus != ChunkUploadStatus.rejected;
     }).length;
   }
 
@@ -359,16 +427,39 @@ class FileTelemetryStore implements TelemetryStore {
     await _replace(temporary, file);
   }
 
-  /// Renames over the destination so a crash never leaves it missing.
+  /// Renames [temporary] over [file] without leaving [file] missing on failure.
   ///
-  /// POSIX rename replaces the destination atomically. On file systems where
-  /// that fails, fall back to delete-then-rename.
+  /// POSIX rename replaces the destination atomically. On platforms where
+  /// renaming over an existing file fails (such as Windows), the existing file
+  /// is moved aside to a backup path first and restored if the final rename
+  /// fails so genuine I/O errors cannot destroy the existing manifest.
   Future<void> _replace(File temporary, File file) async {
     try {
       await temporary.rename(file.path);
+      return;
     } on FileSystemException {
-      if (await file.exists()) await file.delete();
+      if (!await file.exists()) rethrow;
+    }
+
+    final backup = File('${file.path}.bak');
+    if (await backup.exists()) {
+      await backup.delete();
+    }
+    await file.rename(backup.path);
+    try {
       await temporary.rename(file.path);
+    } on FileSystemException {
+      try {
+        await backup.rename(file.path);
+      } catch (_) {
+        // Backup remains on disk for recovery if restoring also fails.
+      }
+      rethrow;
+    }
+    try {
+      if (await backup.exists()) await backup.delete();
+    } catch (_) {
+      // Best-effort cleanup; the new file is already in place.
     }
   }
 }

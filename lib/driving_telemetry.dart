@@ -1,5 +1,6 @@
 export 'src/codec/payload_compression.dart';
 export 'src/codec/telemetry_binary_codec.dart';
+export 'src/config/axis_calibrator.dart';
 export 'src/config/maptiler_configuration.dart';
 export 'src/config/osrm_configuration.dart';
 export 'src/config/telemetry_configuration.dart';
@@ -35,4 +36,5 @@ export 'src/recording/source_leases.dart';
 export 'src/recording/trip_recovery.dart';
 export 'src/storage/file_telemetry_store.dart';
 export 'src/storage/sqlite_telemetry_store.dart';
+export 'src/storage/telemetry_retention.dart';
 export 'src/storage/telemetry_store.dart';

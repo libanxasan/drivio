@@ -368,4 +368,85 @@ void main() {
       throwsArgumentError,
     );
   });
+
+  test('sorts out-of-order locations before DTL1 encoding and tracks outOfOrderSampleCount', () async {
+    final temporary =
+        await Directory.systemTemp.createTemp('telemetry_ooo_');
+    addTearDown(() => temporary.delete(recursive: true));
+    final motion = _FakeMotionSource();
+    final location = _FakeLocationSource();
+    final store = FileTelemetryStore(rootDirectory: temporary);
+    final recorder = DrivingTelemetryRecorder(
+      store: store,
+      motionSource: motion,
+      locationSource: location,
+      configuration: const TelemetryConfiguration(
+        pauseMotionWhenStationary: false,
+      ),
+    );
+
+    final tripId = await recorder.startTrip(userId: 'user-1');
+    for (final ts in <int>[10000, 12000, 11000, 13000]) {
+      location.controller.add(
+        LocationSample(
+          timestampMillis: ts,
+          latitude: 11.57,
+          longitude: 43.14,
+          speedMps: 10,
+          headingDegrees: 90,
+          accuracyMeters: 5,
+        ),
+      );
+    }
+    await pumpEventQueue();
+    final result = await recorder.stopTrip();
+    expect(result.outOfOrderSampleCount, 1);
+
+    final manifest = await store.readManifest(tripId);
+    final continuous = manifest.chunks
+        .firstWhere((c) => c.type == TelemetryChunkType.continuous);
+    final decoded = TelemetryBinaryCodec().decode(
+      Uint8List.fromList(gzip.decode(await store.readStoredChunk(continuous))),
+    );
+    expect(
+      decoded.locations.map((s) => s.timestampMillis).toList(),
+      <int>[10000, 11000, 12000, 13000],
+    );
+
+    await recorder.dispose();
+    await motion.controller.close();
+    await location.controller.close();
+  });
+
+  test('delivers source stream errors as data events on recorder.errors', () async {
+    final temporary =
+        await Directory.systemTemp.createTemp('telemetry_err_');
+    addTearDown(() => temporary.delete(recursive: true));
+    final motion = _FakeMotionSource();
+    final location = _FakeLocationSource();
+    final recorder = DrivingTelemetryRecorder(
+      store: FileTelemetryStore(rootDirectory: temporary),
+      motionSource: motion,
+      locationSource: location,
+    );
+
+    final dataErrors = <Object>[];
+    final streamErrors = <Object>[];
+    recorder.errors.listen(dataErrors.add, onError: streamErrors.add);
+
+    await recorder.startTrip(userId: 'user-1');
+    location.controller.addError(StateError('gps hiccup'));
+    motion.controller.addError(StateError('imu hiccup'));
+    await pumpEventQueue();
+
+    expect(streamErrors, isEmpty);
+    expect(dataErrors, hasLength(2));
+    expect(dataErrors.first.toString(), contains('gps hiccup'));
+    expect(dataErrors.last.toString(), contains('imu hiccup'));
+
+    await recorder.stopTrip();
+    await recorder.dispose();
+    await motion.controller.close();
+    await location.controller.close();
+  });
 }
