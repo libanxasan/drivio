@@ -56,7 +56,7 @@ const body = continuousChunk({
 const upload = await fetch(`${site}/v1/telemetry/chunks`, {
   method: "POST", body,
   headers: {
-    authorization: `Bearer ${token}`, "content-type": "application/octet-stream", "content-encoding": "gzip",
+    authorization: `Bearer ${token}`, "content-type": "application/octet-stream",
     "x-user-id": subject, "x-trip-id": streamId, "x-chunk-id": `continuous-${start}`, "x-chunk-index": "0",
     "x-chunk-type": "continuous", "x-schema-version": "1", "x-payload-format": "compact-binary",
     "x-checksum-sha256": await sha256Hex(body), "x-started-at-ms": String(start), "x-ended-at-ms": String(end),

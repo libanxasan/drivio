@@ -37,7 +37,8 @@ Neither component requires an API key or component-specific environment variable
 | `JWT_PRIVATE_KEY`, `JWKS` | Convex deployment | Required. Convex Auth's RS256 signing key (PKCS#8, newlines replaced by spaces) and its public JWKS. Generate them as in the [Convex Auth manual setup](https://labs.convex.dev/auth/setup/manual). |
 | `SITE_URL` | Convex deployment | Required by Convex Auth. The deployment's `.convex.site` URL is enough for anonymous sign-in. |
 | `ARCHIVE_PERIOD` | Convex deployment | Optional retention (`30d`, `12h`, `90m` or milliseconds). Unset keeps everything. |
-| Application variables | Convex deployment | See [`APPS.md`](APPS.md), for example `TAXI_XPRESS_AUTH_ISSUER`. |
+| `DRIVIO_UPLOAD_REQUESTS_PER_MIN`, `DRIVIO_UPLOAD_BYTES_PER_MIN` | Convex deployment | Optional per-owner upload quotas on `/v1/telemetry/chunks` (defaults: `60` requests/min and `33554432` bytes/min). |
+| Multi-app deployment variables | Host deployment (`drivio-platform`) | Configured in the private host repository rather than this public SDK repository; see [`APPS.md`](APPS.md). |
 | `GEOSPATIAL_LOG_LEVEL` | Convex deployment | Optional. Geospatial defaults to `INFO`. |
 | `CONVEX_DEPLOY_KEY` | CI or deploy shell | Required for noninteractive cloud deployments without a CLI login. |
 | `CONVEX_DEPLOYMENT` | Local CLI `.env.local` | Set by Convex when selecting or creating a development deployment. |

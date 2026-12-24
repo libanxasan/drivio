@@ -1,17 +1,48 @@
 import { createClient } from 'supabase'
 
 const bucketName = 'driving-telemetry'
+const maxCompressedBytes = 4 * 1024 * 1024 // 4 MiB
+const maxDecompressedBytes = 8 * 1024 * 1024 // 8 MiB
+const validChunkTypes = new Set([
+  'continuous',
+  'eventEvidence',
+  'hourlyAggregate',
+  'route',
+  'tripManifest',
+])
+const safeIdPattern = /^[A-Za-z0-9._:-]{1,128}$/
+
+class HttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message)
+  }
+}
 
 function requiredHeader(request: Request, name: string): string {
   const value = request.headers.get(name)
-  if (!value) throw new Error(`Missing required header: ${name}`)
+  if (!value || value.length > 128) {
+    throw new HttpError(400, `Missing or invalid required header: ${name}`)
+  }
   return value
 }
 
-function parseInteger(value: string, name: string): number {
-  const parsed = Number.parseInt(value, 10)
+function requireSafeId(value: string, name: string): string {
+  if (!safeIdPattern.test(value) || value === '.' || value === '..' || value.includes('..')) {
+    throw new HttpError(400, `Invalid identifier header: ${name}`)
+  }
+  return value
+}
+
+function parseNonNegativeInteger(value: string, name: string): number {
+  if (!/^\d+$/.test(value)) {
+    throw new HttpError(400, `Invalid integer header: ${name}`)
+  }
+  const parsed = Number(value)
   if (!Number.isSafeInteger(parsed)) {
-    throw new Error(`Invalid integer header: ${name}`)
+    throw new HttpError(400, `Invalid integer header: ${name}`)
   }
   return parsed
 }
@@ -27,16 +58,123 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
     .join('')
 }
 
+async function readLimitedStream(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  tooLargeMessage: string,
+): Promise<Uint8Array> {
+  const reader = stream.getReader()
+  const parts: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel()
+        throw new HttpError(413, tooLargeMessage)
+      }
+      parts.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const result = new Uint8Array(total)
+  let offset = 0
+  for (const part of parts) {
+    result.set(part, offset)
+    offset += part.byteLength
+  }
+  return result
+}
+
+async function readCompressedBody(request: Request): Promise<Uint8Array> {
+  const contentLength = request.headers.get('content-length')
+  if (contentLength !== null && Number(contentLength) > maxCompressedBytes) {
+    throw new HttpError(413, 'Compressed telemetry payload exceeds 4 MiB limit')
+  }
+  if (!request.body) {
+    throw new HttpError(400, 'Missing telemetry payload')
+  }
+  const bytes = await readLimitedStream(
+    request.body,
+    maxCompressedBytes,
+    'Compressed telemetry payload exceeds 4 MiB limit',
+  )
+  if (bytes.byteLength === 0) {
+    throw new HttpError(400, 'Missing telemetry payload')
+  }
+  return bytes
+}
+
 async function decodeGzipJson(bytes: Uint8Array): Promise<Record<string, unknown>> {
-  const stream = new Blob([bytes])
+  const decompressedStream = new Blob([bytes])
     .stream()
     .pipeThrough(new DecompressionStream('gzip'))
-  const text = await new Response(stream).text()
+  const decompressed = await readLimitedStream(
+    decompressedStream,
+    maxDecompressedBytes,
+    'Decompressed telemetry payload exceeds 8 MiB limit',
+  )
+  const text = new TextDecoder().decode(decompressed)
   const value: unknown = JSON.parse(text)
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('Trip manifest payload must be a JSON object')
+    throw new HttpError(422, 'Trip manifest payload must be a JSON object')
   }
   return value as Record<string, unknown>
+}
+
+async function ensureOwnedTrip(
+  admin: ReturnType<typeof createClient>,
+  userId: string,
+  tripId: string,
+): Promise<void> {
+  const { data: existingTrip, error: selectError } = await admin
+    .from('driving_telemetry_trips')
+    .select('id, user_id')
+    .eq('id', tripId)
+    .maybeSingle()
+  if (selectError) throw selectError
+
+  if (existingTrip) {
+    if (existingTrip.user_id !== userId) {
+      throw new HttpError(403, 'Trip belongs to another user')
+    }
+    // Preserve existing status (never reopen a closed trip on late chunk arrival).
+    const { error: touchError } = await admin
+      .from('driving_telemetry_trips')
+      .update({ updated_at: new Date().toISOString() })
+      .eq('id', tripId)
+      .eq('user_id', userId)
+    if (touchError) throw touchError
+    return
+  }
+
+  const { error: insertError } = await admin
+    .from('driving_telemetry_trips')
+    .insert({
+      id: tripId,
+      user_id: userId,
+      status: 'recording',
+      updated_at: new Date().toISOString(),
+    })
+
+  if (!insertError) return
+  // Handle concurrent first-chunk insert race by re-checking ownership.
+  if (insertError.code === '23505') {
+    const { data: racedTrip, error: reselectError } = await admin
+      .from('driving_telemetry_trips')
+      .select('id, user_id')
+      .eq('id', tripId)
+      .maybeSingle()
+    if (reselectError) throw reselectError
+    if (!racedTrip || racedTrip.user_id !== userId) {
+      throw new HttpError(403, 'Trip belongs to another user')
+    }
+    return
+  }
+  throw insertError
 }
 
 async function applyTripManifest(
@@ -47,24 +185,28 @@ async function applyTripManifest(
 ): Promise<void> {
   const manifest = await decodeGzipJson(bytes)
   if (manifest.tripId !== tripId) {
-    throw new Error('Trip manifest identifier mismatch')
+    throw new HttpError(422, 'Trip manifest identifier mismatch')
   }
 
   const startedAtMillis = Number(manifest.startedAtMillis)
   const endedAtMillis = Number(manifest.endedAtMillis)
-  if (!Number.isSafeInteger(startedAtMillis) || !Number.isSafeInteger(endedAtMillis)) {
-    throw new Error('Trip manifest timestamps are invalid')
+  if (
+    !Number.isSafeInteger(startedAtMillis) ||
+    !Number.isSafeInteger(endedAtMillis) ||
+    endedAtMillis < startedAtMillis
+  ) {
+    throw new HttpError(422, 'Trip manifest timestamps are invalid')
   }
 
   const telemetry = manifest.telemetry
-  const metadata = telemetry && typeof telemetry === 'object' && !Array.isArray(telemetry)
-    ? telemetry
-    : {}
+  const metadata =
+    telemetry && typeof telemetry === 'object' && !Array.isArray(telemetry)
+      ? telemetry
+      : {}
 
   const { error } = await admin
     .from('driving_telemetry_trips')
     .update({
-      user_id: userId,
       started_at: toIso(startedAtMillis),
       ended_at: toIso(endedAtMillis),
       status: 'closed',
@@ -98,36 +240,55 @@ Deno.serve(async (request: Request): Promise<Response> => {
     }
 
     const user = userData.user
-    const tripId = requiredHeader(request, 'x-trip-id')
+    const tripId = requireSafeId(requiredHeader(request, 'x-trip-id'), 'x-trip-id')
     const requestedUserId = requiredHeader(request, 'x-user-id')
     if (requestedUserId !== user.id) {
       return Response.json({ message: 'User identifier mismatch' }, { status: 403 })
     }
 
-    const chunkId = requiredHeader(request, 'x-chunk-id')
-    const chunkIndex = parseInteger(
+    const chunkId = requireSafeId(requiredHeader(request, 'x-chunk-id'), 'x-chunk-id')
+    const chunkIndex = parseNonNegativeInteger(
       requiredHeader(request, 'x-chunk-index'),
       'x-chunk-index',
     )
     const chunkType = requiredHeader(request, 'x-chunk-type')
+    if (!validChunkTypes.has(chunkType)) {
+      throw new HttpError(400, 'Invalid x-chunk-type')
+    }
     const payloadFormat = requiredHeader(request, 'x-payload-format')
-    const schemaVersion = parseInteger(
+    const expectedFormat =
+      chunkType === 'route' || chunkType === 'tripManifest'
+        ? 'json'
+        : 'compact-binary'
+    if (payloadFormat !== expectedFormat) {
+      throw new HttpError(400, 'Invalid x-payload-format for chunk type')
+    }
+    const schemaVersion = parseNonNegativeInteger(
       requiredHeader(request, 'x-schema-version'),
       'x-schema-version',
     )
-    const expectedChecksum = requiredHeader(request, 'x-checksum-sha256')
-    const startedAtMillis = parseInteger(
+    if (schemaVersion !== 1) {
+      throw new HttpError(400, 'Unsupported schema version')
+    }
+    const expectedChecksum = requiredHeader(request, 'x-checksum-sha256').toLowerCase()
+    if (!/^[a-f0-9]{64}$/.test(expectedChecksum)) {
+      throw new HttpError(400, 'Invalid x-checksum-sha256')
+    }
+    const startedAtMillis = parseNonNegativeInteger(
       requiredHeader(request, 'x-started-at-ms'),
       'x-started-at-ms',
     )
-    const endedAtMillis = parseInteger(
+    const endedAtMillis = parseNonNegativeInteger(
       requiredHeader(request, 'x-ended-at-ms'),
       'x-ended-at-ms',
     )
+    if (endedAtMillis < startedAtMillis) {
+      throw new HttpError(400, 'x-ended-at-ms precedes x-started-at-ms')
+    }
 
-    const bytes = new Uint8Array(await request.arrayBuffer())
+    const bytes = await readCompressedBody(request)
     const actualChecksum = await sha256Hex(bytes)
-    if (actualChecksum !== expectedChecksum.toLowerCase()) {
+    if (actualChecksum !== expectedChecksum) {
       return Response.json({ message: 'Checksum mismatch' }, { status: 422 })
     }
 
@@ -135,33 +296,23 @@ Deno.serve(async (request: Request): Promise<Response> => {
       auth: { persistSession: false, autoRefreshToken: false },
     })
 
-    const extension = payloadFormat === 'json' ? 'json.gz' : 'dtl.gz'
-    const storagePath = `${user.id}/${tripId}/${chunkType}/${chunkIndex}-${chunkId}.${extension}`
+    await ensureOwnedTrip(admin, user.id, tripId)
 
-    const { error: tripError } = await admin
-      .from('driving_telemetry_trips')
-      .upsert(
-        {
-          id: tripId,
-          user_id: user.id,
-          status: 'recording',
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'id' },
-      )
-    if (tripError) throw tripError
-
-    const { data: existing } = await admin
+    const { data: existing, error: existingError } = await admin
       .from('driving_telemetry_chunks')
-      .select('id, checksum_sha256')
+      .select('id, checksum_sha256, chunk_index')
       .eq('trip_id', tripId)
       .eq('chunk_id', chunkId)
       .maybeSingle()
+    if (existingError) throw existingError
 
     if (existing) {
-      if (existing.checksum_sha256 !== actualChecksum) {
+      if (
+        existing.checksum_sha256 !== actualChecksum ||
+        existing.chunk_index !== chunkIndex
+      ) {
         return Response.json(
-          { message: 'Existing idempotency key has a different checksum' },
+          { message: 'Existing idempotency key has a different checksum or index' },
           { status: 409 },
         )
       }
@@ -174,6 +325,9 @@ Deno.serve(async (request: Request): Promise<Response> => {
         chunkId: existing.id,
       })
     }
+
+    const extension = payloadFormat === 'json' ? 'json.gz' : 'dtl.gz'
+    const storagePath = `${user.id}/${tripId}/${chunkType}/${chunkIndex}-${chunkId}.${extension}`
 
     const { error: storageError } = await admin.storage
       .from(bucketName)
@@ -204,6 +358,12 @@ Deno.serve(async (request: Request): Promise<Response> => {
 
     if (insertError) {
       await admin.storage.from(bucketName).remove([storagePath])
+      if (insertError.code === '23505') {
+        return Response.json(
+          { message: 'Conflicting trip chunk ID or chunk index' },
+          { status: 409 },
+        )
+      }
       throw insertError
     }
 
@@ -220,10 +380,13 @@ Deno.serve(async (request: Request): Promise<Response> => {
       { status: 201 },
     )
   } catch (error) {
+    if (error instanceof HttpError) {
+      return Response.json({ message: error.message }, { status: error.status })
+    }
     console.error(error)
     return Response.json(
-      { message: error instanceof Error ? error.message : String(error) },
-      { status: 400 },
+      { message: 'Unable to store telemetry' },
+      { status: 500 },
     )
   }
 })

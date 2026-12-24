@@ -165,6 +165,77 @@ export const discardUnlinkedBlob = internalMutation({
   },
 });
 
+const quotaWindowMs = 60_000;
+const defaultRequestsPerMinute = 60;
+const defaultBytesPerMinute = 32 * 1024 * 1024;
+
+function positiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export const checkAndRecordUploadQuota = internalMutation({
+  args: { owner: v.string(), byteLength: v.number() },
+  returns: v.object({ allowed: v.boolean(), retryAfterMs: v.number() }),
+  handler: async (ctx, { owner, byteLength }) => {
+    const now = Date.now();
+    const windowStart = Math.floor(now / quotaWindowMs) * quotaWindowMs;
+    const maxRequests = positiveIntEnv(
+      "DRIVIO_UPLOAD_REQUESTS_PER_MIN",
+      defaultRequestsPerMinute,
+    );
+    const maxBytes = positiveIntEnv(
+      "DRIVIO_UPLOAD_BYTES_PER_MIN",
+      defaultBytesPerMinute,
+    );
+    const existing = await ctx.db
+      .query("uploadQuotas")
+      .withIndex("by_owner", (q) => q.eq("owner", owner))
+      .unique();
+
+    if (existing && existing.windowStart === windowStart) {
+      if (
+        existing.requests + 1 > maxRequests ||
+        existing.bytes + byteLength > maxBytes
+      ) {
+        return {
+          allowed: false,
+          retryAfterMs: Math.max(1_000, windowStart + quotaWindowMs - now),
+        };
+      }
+      await ctx.db.patch(existing._id, {
+        requests: existing.requests + 1,
+        bytes: existing.bytes + byteLength,
+      });
+      return { allowed: true, retryAfterMs: 0 };
+    }
+
+    if (byteLength > maxBytes) {
+      return {
+        allowed: false,
+        retryAfterMs: Math.max(1_000, windowStart + quotaWindowMs - now),
+      };
+    }
+    if (existing) {
+      await ctx.db.patch(existing._id, {
+        windowStart,
+        requests: 1,
+        bytes: byteLength,
+      });
+    } else {
+      await ctx.db.insert("uploadQuotas", {
+        owner,
+        windowStart,
+        requests: 1,
+        bytes: byteLength,
+      });
+    }
+    return { allowed: true, retryAfterMs: 0 };
+  },
+});
+
 export const nearby = query({
   args: {
     ...coordinates.fields,

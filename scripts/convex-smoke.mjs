@@ -128,7 +128,6 @@ async function upload(
   const headers = {
     ...(subject ? { authorization: `Bearer ${token(subject)}` } : {}),
     "content-type": "application/octet-stream",
-    "content-encoding": "gzip",
     "idempotency-key": `${tripId}:${chunk.chunkId}`,
     "x-user-id": headerUser,
     "x-trip-id": tripId,

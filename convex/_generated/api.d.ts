@@ -19,7 +19,6 @@ import type * as inspectTelemetry from "../inspectTelemetry.js";
 import type * as retention from "../retention.js";
 import type * as streamFormat from "../streamFormat.js";
 import type * as streams from "../streams.js";
-import type * as taxiXpress from "../taxiXpress.js";
 import type * as telemetry from "../telemetry.js";
 import type * as telemetryFormat from "../telemetryFormat.js";
 
@@ -41,7 +40,6 @@ declare const fullApi: ApiFromModules<{
   retention: typeof retention;
   streamFormat: typeof streamFormat;
   streams: typeof streams;
-  taxiXpress: typeof taxiXpress;
   telemetry: typeof telemetry;
   telemetryFormat: typeof telemetryFormat;
 }>;
@@ -75,5 +73,4 @@ export declare const internal: FilterApi<
 export declare const components: {
   geospatial: import("@convex-dev/geospatial/_generated/component.js").ComponentApi<"geospatial">;
   batchedReplay: import("@convex-dev/batched-replay/_generated/component.js").ComponentApi<"batchedReplay">;
-  taxiXpress: import("../../apps/taxi-xpress/convex/_generated/component.js").ComponentApi<"taxiXpress">;
 };
