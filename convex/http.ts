@@ -1,4 +1,7 @@
 import { httpRouter } from "convex/server";
+import { apps } from "./apps";
+import { auth } from "./auth";
+import { drivioApp, principal } from "./identity";
 import { internal } from "./_generated/api";
 import { httpAction } from "./_generated/server";
 import { inspectUpload } from "./inspectTelemetry";
@@ -97,6 +100,9 @@ async function readCompressedBody(request: Request): Promise<ArrayBuffer> {
 
 const http = httpRouter();
 
+// Convex Auth for DriVio's own clients: OpenID configuration and JWKS.
+auth.addHttpRoutes(http);
+
 http.route({
   path: "/v1/telemetry/chunks",
   method: "POST",
@@ -104,7 +110,12 @@ http.route({
     const identity = await ctx.auth.getUserIdentity();
     if (!identity)
       return Response.json({ message: "Unauthorized" }, { status: 401 });
-    if (request.headers.get("x-user-id") !== identity.subject) {
+    const who = principal(identity);
+    // Applications keep their own archives; this route is DriVio's own archive.
+    if (who?.app !== drivioApp) {
+      return Response.json({ message: "Use your application's archive" }, { status: 403 });
+    }
+    if (request.headers.get("x-user-id") !== who.subject) {
       return Response.json(
         { message: "User identifier mismatch" },
         { status: 403 },
@@ -129,7 +140,7 @@ http.route({
       let receipt;
       try {
         receipt = await ctx.runMutation(internal.telemetry.persist, {
-          owner: identity.tokenIdentifier,
+          owner: who.owner,
           tripId,
           chunk,
           storageId,
@@ -150,6 +161,10 @@ http.route({
         );
       }
       const alreadyExisted = receipt.status === "duplicate";
+      // New archive data may fill gaps in this owner's live stream.
+      if (!alreadyExisted && chunk.type === "continuous") {
+        await ctx.runMutation(internal.backfill.wake, { owner: who.owner });
+      }
       return Response.json(
         { accepted: true, alreadyExisted, chunkId: receipt.id },
         {
@@ -171,5 +186,11 @@ http.route({
     }
   }),
 });
+
+for (const app of apps) {
+  for (const route of app.routes) {
+    http.route({ path: route.path, method: "POST", handler: route.handler });
+  }
+}
 
 export default http;

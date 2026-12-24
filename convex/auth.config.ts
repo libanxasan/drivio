@@ -1,23 +1,10 @@
 import type { AuthConfig } from "convex/server";
+import { taxiXpressAuthProviders } from "../apps/taxi-xpress/host/auth";
 
-const issuer = process.env.DRIVIO_AUTH_ISSUER;
-const algorithm = process.env.DRIVIO_AUTH_ALGORITHM ?? "ES256";
-if (algorithm !== "ES256" && algorithm !== "RS256") {
-  throw new Error("DRIVIO_AUTH_ALGORITHM must be ES256 or RS256");
-}
-
+// Convex Auth for DriVio's own clients, plus one issuer per application.
 export default {
-  providers: issuer
-    ? [
-        {
-          type: "customJwt",
-          issuer,
-          algorithm,
-          applicationID: process.env.DRIVIO_AUTH_AUDIENCE ?? "authenticated",
-          jwks:
-            process.env.DRIVIO_AUTH_JWKS ??
-            `${issuer.replace(/\/$/, "")}/.well-known/jwks.json`,
-        },
-      ]
-    : [],
+  providers: [
+    { domain: process.env.CONVEX_SITE_URL!, applicationID: "convex" },
+    ...taxiXpressAuthProviders(),
+  ],
 } satisfies AuthConfig;

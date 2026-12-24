@@ -14,7 +14,7 @@ type Inspection =
   | { ok: true; samples: ReplayPoint[] }
   | { ok: false; message: string };
 
-function decompress(bytes: ArrayBuffer): Uint8Array {
+export function decompress(bytes: ArrayBuffer): Uint8Array {
   const inflater = new Inflate({ chunkSize: 32 * 1024, windowBits: 31 });
   const chunks: Uint8Array[] = [];
   let size = 0;

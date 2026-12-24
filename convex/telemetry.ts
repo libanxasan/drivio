@@ -13,12 +13,15 @@ import {
   validCoordinates,
 } from "./telemetryFormat";
 import type { ChunkMetadata, ReplayPoint } from "./telemetryFormat";
+import { archivePeriodMs } from "./archivePeriod";
+import { drivioApp, principal } from "./identity";
 
 const locations = new GeospatialIndex<Id<"trips">, { owner: string }>(
   components.geospatial,
 );
-const replay = new BatchedReplay<ReplayPoint>(components.batchedReplay, {
-  retentionMs: 7 * 24 * 60 * 60 * 1_000,
+// Replay batches are kept until ARCHIVE_PERIOD; without it, forever.
+const replay = () => new BatchedReplay<ReplayPoint>(components.batchedReplay, {
+  retentionMs: archivePeriodMs() ?? undefined,
 });
 
 function findTrip(db: QueryCtx["db"], owner: string, tripId: string) {
@@ -31,9 +34,9 @@ function findTrip(db: QueryCtx["db"], owner: string, tripId: string) {
 }
 
 async function requireOwner(ctx: QueryCtx) {
-  const identity = await ctx.auth.getUserIdentity();
-  if (!identity) throw new ConvexError("Unauthorized");
-  return identity.tokenIdentifier;
+  const who = principal(await ctx.auth.getUserIdentity());
+  if (who?.app !== drivioApp) throw new ConvexError("Unauthorized");
+  return who.owner;
 }
 
 export const persist = internalMutation({
@@ -130,7 +133,7 @@ export const persist = internalMutation({
       const scale = span > 60_000 ? duration / span : 1;
       // One stream per archived chunk keeps late uploads in capture order on read.
       // Retain capture time separately because the component assigns server time.
-      const appended = await replay.append(ctx, {
+      const appended = await replay().append(ctx, {
         room: tripKey,
         stream: chunkKey,
         duration,
@@ -251,7 +254,7 @@ export const history = query({
       .take(limit + 1);
     const chunks = await Promise.all(
       rows.slice(0, limit).map(async (row) => {
-        const page = await replay.history(ctx, {
+        const page = await replay().history(ctx, {
           room: trip._id,
           stream: row._id,
           limit: 1,
