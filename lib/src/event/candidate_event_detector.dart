@@ -53,10 +53,21 @@ class _ThresholdState {
 /// Detects candidate events only, without calculating scores or penalties.
 class CandidateEventDetector {
   /// Creates a detector.
-  CandidateEventDetector(this.configuration);
+  CandidateEventDetector(this.configuration)
+      : _axisMapping = configuration.axisMapping;
 
   /// Recorder settings.
   final TelemetryConfiguration configuration;
+
+  VehicleAxisMapping _axisMapping;
+
+  /// Active device-to-vehicle axis mapping.
+  VehicleAxisMapping get axisMapping => _axisMapping;
+
+  /// Replaces the active axis mapping (for example after runtime calibration).
+  void updateAxisMapping(VehicleAxisMapping mapping) {
+    _axisMapping = mapping;
+  }
 
   final Map<TelemetryEventType, _ThresholdState> _states =
       <TelemetryEventType, _ThresholdState>{};
@@ -114,7 +125,7 @@ class CandidateEventDetector {
   /// Processes a raw motion sample and returns completed candidate events.
   List<TelemetryEventCandidate> addMotion(RawMotionSample sample) {
     final timestampMillis = sample.timestampMicros ~/ 1000;
-    final mapping = configuration.axisMapping;
+    final mapping = _axisMapping;
     final longitudinal = mapping.forward.project(sample.userAcceleration);
     final lateral = mapping.lateral.project(sample.userAcceleration);
     final yaw = mapping.vertical.project(sample.gyroscope);
@@ -288,7 +299,7 @@ class CandidateEventDetector {
       longitude: location?.longitude,
       effectiveSpeedLimitKph: effectiveSpeedLimitKph,
       metadata: <String, Object?>{
-        'axisMappingCalibrated': configuration.axisMapping.isCalibrated,
+        'axisMappingCalibrated': _axisMapping.isCalibrated,
         'sampleCount': state.sampleCount,
       },
     );
@@ -300,13 +311,13 @@ class CandidateEventDetector {
   double _baseConfidence(TelemetryEventType type) {
     return switch (type) {
       TelemetryEventType.harshAccelerationCandidate =>
-        configuration.axisMapping.isCalibrated ? 0.85 : 0.55,
+        _axisMapping.isCalibrated ? 0.85 : 0.55,
       TelemetryEventType.harshBrakingCandidate =>
-        configuration.axisMapping.isCalibrated ? 0.88 : 0.58,
+        _axisMapping.isCalibrated ? 0.88 : 0.58,
       TelemetryEventType.swervingCandidate =>
-        configuration.axisMapping.isCalibrated ? 0.78 : 0.42,
+        _axisMapping.isCalibrated ? 0.78 : 0.42,
       TelemetryEventType.abruptLaneChangeCandidate =>
-        configuration.axisMapping.isCalibrated ? 0.62 : 0.32,
+        _axisMapping.isCalibrated ? 0.62 : 0.32,
       TelemetryEventType.speedingCandidate => _effectiveSpeedLimit.confidence,
       TelemetryEventType.gpsQualityLoss => 0.8,
       TelemetryEventType.phoneMovement => 0.85,

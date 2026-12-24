@@ -28,9 +28,9 @@ class ExampleServices {
     final online = session != null && userId != null;
 
     const configuration = TelemetryConfiguration();
-    final synchronizer = online
-        ? TelemetrySynchronizer(
-            store: store, backend: config.createBackend(session))
+    final backend = online ? config.createBackend(session) : null;
+    final synchronizer = backend != null
+        ? TelemetrySynchronizer(store: store, backend: backend)
         : null;
 
     // One GPS and one motion source, shared by automatic detection and the recorder.
@@ -85,7 +85,10 @@ class ExampleServices {
               userId: () => owner,
             )
           : null,
-      onDispose: store.close,
+      onDispose: () async {
+        backend?.close();
+        await store.close();
+      },
     );
   }
 }

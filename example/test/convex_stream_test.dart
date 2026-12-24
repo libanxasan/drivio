@@ -183,4 +183,145 @@ void main() {
     await recorder.stopTrip();
     await recorder.dispose();
   });
+
+  test('does not drop unsent items when buffer overflows during an in-flight flush',
+      () async {
+    final firstSendStarted = Completer<void>();
+    final allowFirstSendToFinish = Completer<void>();
+    final sentTimestamps = <int>[];
+    var publishCalls = 0;
+    final client = MockClient((request) async {
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      if (body['path'] == 'auth:signIn') {
+        return ok({
+          'tokens': {'token': jwt('user-a'), 'refreshToken': 'refresh-1'}
+        });
+      }
+      if (body['path'] == 'streams:publish') {
+        publishCalls++;
+        final pts = (body['args']['points'] as List).cast<Map<String, dynamic>>();
+        if (publishCalls == 1) {
+          firstSendStarted.complete();
+          await allowFirstSendToFinish.future;
+        }
+        sentTimestamps.addAll(pts.map((p) => p['t'] as int));
+        return ok({'inserted': pts.length});
+      }
+      return ok(null);
+    });
+    final session = ConvexSession('https://deployment.test',
+        client: client,
+        file: () async => File('${temporary.path}/session.json'));
+    await session.ensureSignedIn();
+    final location = _Location();
+    final recorder = DrivingTelemetryRecorder(
+      store: FileTelemetryStore(rootDirectory: temporary),
+      locationSource: location,
+      motionSource: _Motion(),
+    );
+    final stream = LiveStreamPublisher(
+      recorder: recorder,
+      session: session,
+      flushInterval: const Duration(hours: 1),
+      maximumPending: 5,
+    );
+    stream.start();
+    await recorder.startTrip(userId: 'user-a');
+    await pumpEventQueue();
+    for (var i = 0; i < 5; i++) {
+      location.controller.add(LocationSample(
+        timestampMillis: 1000 + i * 1000,
+        latitude: 11.57,
+        longitude: 43.14,
+        speedMps: 10,
+        headingDegrees: 90,
+        accuracyMeters: 5,
+      ));
+    }
+    await pumpEventQueue();
+
+    final firstFlush = stream.flush();
+    await firstSendStarted.future;
+
+    // Two more samples arrive while flush #1 is in flight, evicting 1000 and 2000.
+    for (var i = 5; i < 7; i++) {
+      location.controller.add(LocationSample(
+        timestampMillis: 1000 + i * 1000,
+        latitude: 11.57,
+        longitude: 43.14,
+        speedMps: 10,
+        headingDegrees: 90,
+        accuracyMeters: 5,
+      ));
+    }
+    await pumpEventQueue();
+    allowFirstSendToFinish.complete();
+    await firstFlush;
+
+    // Second flush must send 6000 and 7000 rather than having dropped them!
+    await stream.flush();
+    expect(sentTimestamps, [1000, 2000, 3000, 4000, 5000, 6000, 7000]);
+
+    await stream.stop();
+    await recorder.stopTrip();
+    await recorder.dispose();
+  });
+
+  test('drains multiple batches before closing a finished stream', () async {
+    final calls = <Map<String, dynamic>>[];
+    final client = MockClient((request) async {
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      if (body['path'] == 'auth:signIn') {
+        return ok({
+          'tokens': {'token': jwt('user-a'), 'refreshToken': 'refresh-1'}
+        });
+      }
+      calls.add(body);
+      if (body['path'] == 'streams:publish') {
+        return ok({'inserted': (body['args']['points'] as List).length});
+      }
+      return ok(null);
+    });
+    final session = ConvexSession('https://deployment.test',
+        client: client,
+        file: () async => File('${temporary.path}/session.json'));
+    await session.ensureSignedIn();
+    final location = _Location();
+    final recorder = DrivingTelemetryRecorder(
+      store: FileTelemetryStore(rootDirectory: temporary),
+      locationSource: location,
+      motionSource: _Motion(),
+    );
+    final stream = LiveStreamPublisher(
+      recorder: recorder,
+      session: session,
+      flushInterval: const Duration(hours: 1),
+      maximumPending: 600,
+    );
+    stream.start();
+    final tripId = await recorder.startTrip(userId: 'user-a');
+    await pumpEventQueue();
+    for (var i = 0; i < 350; i++) {
+      location.controller.add(LocationSample(
+        timestampMillis: 10000 + i * 1000,
+        latitude: 11.57,
+        longitude: 43.14,
+        speedMps: 10,
+        headingDegrees: 90,
+        accuracyMeters: 5,
+      ));
+    }
+    await pumpEventQueue();
+
+    await recorder.stopTrip();
+    await stream.stop();
+    final publishCalls =
+        calls.where((c) => c['path'] == 'streams:publish').toList();
+    expect(publishCalls, hasLength(2));
+    expect((publishCalls[0]['args']['points'] as List), hasLength(300));
+    expect((publishCalls[1]['args']['points'] as List), hasLength(50));
+    expect(calls.last['path'], 'streams:close');
+    expect(calls.last['args'], {'streamId': tripId});
+    await recorder.dispose();
+  });
 }

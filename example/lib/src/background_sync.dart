@@ -18,7 +18,11 @@ void backgroundSyncDispatcher() {
     const config = ExampleConfig.fromEnvironment();
     final session = config.createSession();
     if (session == null) return true;
-    await session.restore();
+    try {
+      await session.restore();
+    } catch (_) {
+      return false;
+    }
     if (session.userId == null) return true;
     final backend = config.createBackend(session);
 
@@ -30,6 +34,7 @@ void backgroundSyncDispatcher() {
         TelemetrySynchronizer(store: store, backend: backend),
       );
     } finally {
+      backend.close();
       await store.close();
     }
   });

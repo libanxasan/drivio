@@ -13,6 +13,9 @@ enum ChunkUploadStatus {
 
   /// The most recent upload attempt failed.
   failed,
+
+  /// Permanently rejected by the backend or exhausted its retry budget.
+  rejected,
 }
 
 /// Persisted chunk metadata.
@@ -33,6 +36,7 @@ class StoredTelemetryChunk {
     this.retryCount = 0,
     this.lastError,
     this.lastAttemptAtMillis,
+    this.payloadDeleted = false,
   });
 
   /// Stable chunk identifier.
@@ -77,6 +81,9 @@ class StoredTelemetryChunk {
   /// Wall-clock time of the most recent upload attempt.
   final int? lastAttemptAtMillis;
 
+  /// Whether the local compressed payload bytes have been deleted.
+  final bool payloadDeleted;
+
   /// Copy with changed upload state.
   StoredTelemetryChunk copyWith({
     ChunkUploadStatus? uploadStatus,
@@ -84,6 +91,7 @@ class StoredTelemetryChunk {
     String? lastError,
     bool clearLastError = false,
     int? lastAttemptAtMillis,
+    bool? payloadDeleted,
   }) {
     return StoredTelemetryChunk(
       chunkId: chunkId,
@@ -100,6 +108,7 @@ class StoredTelemetryChunk {
       retryCount: retryCount ?? this.retryCount,
       lastError: clearLastError ? null : lastError ?? this.lastError,
       lastAttemptAtMillis: lastAttemptAtMillis ?? this.lastAttemptAtMillis,
+      payloadDeleted: payloadDeleted ?? this.payloadDeleted,
     );
   }
 
@@ -119,6 +128,7 @@ class StoredTelemetryChunk {
         'retryCount': retryCount,
         'lastError': lastError,
         'lastAttemptAtMillis': lastAttemptAtMillis,
+        'payloadDeleted': payloadDeleted,
       };
 
   /// Creates metadata from JSON.
@@ -139,6 +149,7 @@ class StoredTelemetryChunk {
       retryCount: (json['retryCount'] as int?) ?? 0,
       lastError: json['lastError'] as String?,
       lastAttemptAtMillis: json['lastAttemptAtMillis'] as int?,
+      payloadDeleted: (json['payloadDeleted'] as bool?) ?? false,
     );
   }
 }

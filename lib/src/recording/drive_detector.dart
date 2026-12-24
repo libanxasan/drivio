@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:math' as math;
 
 import '../model/location_sample.dart';
@@ -80,15 +81,16 @@ class DriveDetector {
   int? _lastUsableFixMillis;
   int? _lastMotionActiveMillis;
   int? _lastMotionSampleMillis;
-  final _window = <(int, double)>[];
+  final Queue<(int, double)> _window = Queue<(int, double)>();
   double _windowSquares = 0;
 
   /// Whether a drive is in progress.
   bool get isDriving => _driving;
 
   /// Current accelerometer activity (RMS of user acceleration, m/s²).
-  double get motionRms =>
-      _window.isEmpty ? 0 : math.sqrt(_windowSquares / _window.length);
+  double get motionRms => _window.isEmpty
+      ? 0
+      : math.sqrt(math.max(0.0, _windowSquares) / _window.length);
 
   bool _motionRecent(int nowMillis) {
     final lastSample = _lastMotionSampleMillis;
@@ -119,12 +121,14 @@ class DriveDetector {
     final t = sample.timestampMicros ~/ 1000;
     final a = sample.userAcceleration;
     final squared = a.x * a.x + a.y * a.y + a.z * a.z;
-    _window.add((t, squared));
+    if (!squared.isFinite) return null;
+    _window.addLast((t, squared));
     _windowSquares += squared;
     while (_window.isNotEmpty &&
         t - _window.first.$1 > configuration.motionWindow.inMilliseconds) {
-      _windowSquares -= _window.removeAt(0).$2;
+      _windowSquares = math.max(0.0, _windowSquares - _window.removeFirst().$2);
     }
+    if (_window.isEmpty) _windowSquares = 0.0;
     _lastMotionSampleMillis = t;
     if (motionRms >= configuration.motionActiveRmsMps2) {
       _lastMotionActiveMillis = t;

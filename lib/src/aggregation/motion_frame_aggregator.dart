@@ -8,10 +8,20 @@ class MotionFrameAggregator {
   /// Creates an aggregator.
   MotionFrameAggregator({
     required this.configuration,
-  });
+  }) : _axisMapping = configuration.axisMapping;
 
   /// Recorder settings.
   final TelemetryConfiguration configuration;
+
+  VehicleAxisMapping _axisMapping;
+
+  /// Active device-to-vehicle axis mapping.
+  VehicleAxisMapping get axisMapping => _axisMapping;
+
+  /// Replaces the active axis mapping (for example after runtime calibration).
+  void updateAxisMapping(VehicleAxisMapping mapping) {
+    _axisMapping = mapping;
+  }
 
   int? _frameStartMillis;
   int? _lastTimestampMillis;
@@ -59,7 +69,6 @@ class MotionFrameAggregator {
     return frame;
   }
 
-
   /// Clears any partial frame.
   void reset() => _resetWindow(null);
 
@@ -69,7 +78,7 @@ class MotionFrameAggregator {
   }
 
   void _addValues(RawMotionSample sample) {
-    final mapping = configuration.axisMapping;
+    final mapping = _axisMapping;
     final acceleration = sample.userAcceleration;
     final gyroscope = sample.gyroscope;
 
@@ -96,7 +105,7 @@ class MotionFrameAggregator {
       pitchRate: _pitch.snapshot(),
       rollRate: _roll.snapshot(),
       phoneStability: stability,
-      axisMappingCalibrated: configuration.axisMapping.isCalibrated,
+      axisMappingCalibrated: _axisMapping.isCalibrated,
     );
   }
 

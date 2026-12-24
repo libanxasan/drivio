@@ -275,4 +275,149 @@ void main() {
     expect(backend.uploadedChunkIds, [stored.chunkId]);
     expect(await reopened.listPendingChunks(), isEmpty);
   });
+
+  test('omits content-encoding gzip and prevents additionalHeaders from overriding reserved headers', () async {
+    final store = FileTelemetryStore(rootDirectory: await _createRoot());
+    await _seedChunks(store);
+    late Map<String, String> capturedHeaders;
+    final backend = HttpTelemetryBackendClient(
+      endpoint: Uri.https('example.test', '/telemetry'),
+      authorizationTokenProvider: () async => 'real-token',
+      additionalHeaders: const <String, String>{
+        'Authorization': 'Bearer spoofed',
+        'X-Trip-Id': 'spoofed-trip',
+        'Content-Encoding': 'gzip',
+        'Idempotency-Key': 'spoofed-key',
+        'X-Custom-Tenant': 'fleet-a',
+      },
+      client: MockClient((request) async {
+        capturedHeaders = request.headers;
+        return http.Response('{"accepted":true}', 200);
+      }),
+    );
+    addTearDown(backend.close);
+
+    final result = await TelemetrySynchronizer(store: store, backend: backend)
+        .synchronize();
+    expect(result.uploaded, 1);
+    expect(capturedHeaders.keys.map((k) => k.toLowerCase()),
+        isNot(contains('content-encoding')));
+    expect(capturedHeaders['authorization'], 'Bearer real-token');
+    expect(capturedHeaders['x-trip-id'], 'trip-1');
+    expect(capturedHeaders['idempotency-key'], 'trip-1:chunk-0');
+    expect(capturedHeaders['X-Custom-Tenant'] ?? capturedHeaders['x-custom-tenant'],
+        'fleet-a');
+  });
+
+  test('refreshes authorization token once on 401 and interrupts without burning retry budget if still 401', () async {
+    final store = FileTelemetryStore(rootDirectory: await _createRoot());
+    await _seedChunks(store, count: 2);
+    final authHeaders = <String?>[];
+    var refreshCalls = 0;
+
+    final recoveringBackend = HttpTelemetryBackendClient(
+      endpoint: Uri.https('example.test', '/telemetry'),
+      authorizationTokenProvider: () async => 'stale-token',
+      refreshAuthorizationToken: () async {
+        refreshCalls++;
+        return 'fresh-token';
+      },
+      client: MockClient((request) async {
+        authHeaders.add(request.headers['authorization']);
+        if (request.headers['authorization'] == 'Bearer stale-token') {
+          return http.Response('expired', 401);
+        }
+        return http.Response('{"accepted":true}', 200);
+      }),
+    );
+    addTearDown(recoveringBackend.close);
+
+    final recovered = await TelemetrySynchronizer(
+      store: store,
+      backend: recoveringBackend,
+    ).synchronize(maximumChunks: 1);
+    expect(recovered.uploaded, 1);
+    expect(refreshCalls, 1);
+    expect(authHeaders, ['Bearer stale-token', 'Bearer fresh-token']);
+
+    // Now test persistent 401: retries refresh once, then interrupts without incrementing retryCount.
+    var failingRefreshCalls = 0;
+    final failingBackend = HttpTelemetryBackendClient(
+      endpoint: Uri.https('example.test', '/telemetry'),
+      authorizationTokenProvider: () async => 'bad-1',
+      refreshAuthorizationToken: () async {
+        failingRefreshCalls++;
+        return 'bad-2';
+      },
+      client: MockClient((_) async => http.Response('unauthorized', 401)),
+    );
+    addTearDown(failingBackend.close);
+
+    final interrupted = await TelemetrySynchronizer(
+      store: store,
+      backend: failingBackend,
+    ).synchronize();
+    expect(failingRefreshCalls, 1);
+    expect(interrupted.interrupted, isTrue);
+    expect(interrupted.failed, 1);
+    final chunk1 = (await store.readManifest('trip-1'))
+        .chunks
+        .singleWhere((c) => c.chunkId == 'chunk-1');
+    expect(chunk1.retryCount, 0,
+        reason: '401 auth failure must not burn chunk retry budget');
+  });
+
+  test('marks permanent 4xx errors and retry-exhausted or aged chunks as rejected', () async {
+    final store = FileTelemetryStore(rootDirectory: await _createRoot());
+    await _seedChunks(store, count: 3);
+
+    final backend = HttpTelemetryBackendClient(
+      endpoint: Uri.https('example.test', '/telemetry'),
+      client: MockClient((request) async {
+        return switch (request.headers['x-chunk-id']) {
+          'chunk-0' => http.Response('malformed DTL1', 400),
+          'chunk-1' => http.Response('conflict', 409),
+          _ => http.Response('too old', 500),
+        };
+      }),
+    );
+    addTearDown(backend.close);
+
+    final sync = TelemetrySynchronizer(
+      store: store,
+      backend: backend,
+      retryPolicy: const UploadRetryPolicy(
+        baseDelay: Duration.zero,
+        maximumDelay: Duration.zero,
+        jitter: 0,
+        maximumAttempts: 2,
+      ),
+    );
+
+    final pass1 = await sync.synchronize();
+    // chunk-0 rejected immediately (400), chunk-1 failed (attempt 1/2), chunk-2 failed (attempt 1/2).
+    expect(pass1.rejected, 1);
+    expect(pass1.failed, 2);
+
+    final pass2 = await sync.synchronize();
+    // chunk-1 and chunk-2 reach attempt 2/2 -> rejected!
+    expect(pass2.rejected, 2);
+    expect(await store.listPendingChunks(), isEmpty);
+
+    // Also test age-cap rejection directly in pre-pass.
+    final agedRoot = await _createRoot();
+    final agedStore = FileTelemetryStore(rootDirectory: agedRoot);
+    await _seedChunks(agedStore, count: 1); // endedAtMillis = 2000
+    final agedResult = await TelemetrySynchronizer(
+      store: agedStore,
+      backend: _ScriptedBackend(<String>{}),
+      retryPolicy: const UploadRetryPolicy(
+        maximumAge: Duration(days: 7),
+      ),
+      clock: () => 2000 + const Duration(days: 8).inMilliseconds,
+    ).synchronize();
+    expect(agedResult.rejected, 1);
+    expect(agedResult.attempted, 0);
+    expect(await agedStore.listPendingChunks(), isEmpty);
+  });
 }

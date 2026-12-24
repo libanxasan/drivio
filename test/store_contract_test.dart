@@ -127,6 +127,40 @@ void main() {
         await _write(store, 'trip-1', 0);
         expect((await store.readManifest('trip-1')).chunks, hasLength(1));
       });
+
+      test('rejects duplicate tripId and colliding chunkIndex for a different chunkId', () async {
+        await _createTrip(store, 'trip-1', 1000);
+        await expectLater(_createTrip(store, 'trip-1', 1000), throwsA(anything));
+        await _write(store, 'trip-1', 0);
+
+        final colliding = TelemetryChunk(
+          schemaVersion: TelemetryBinaryCodec.schemaVersion,
+          tripId: 'trip-1',
+          chunkId: 'different-chunk-id',
+          chunkIndex: 0,
+          type: TelemetryChunkType.continuous,
+          startedAtMillis: 1000,
+          endedAtMillis: 2000,
+        );
+        await expectLater(
+          store.writeChunk(colliding, TelemetryBinaryCodec().encode(colliding)),
+          throwsA(anything),
+        );
+      });
+
+      test('markRejected removes chunk from pending uploads and deleteTrip removes trip completely', () async {
+        await _createTrip(store, 'trip-1', 1000);
+        await _write(store, 'trip-1', 0);
+        await store.markRejected('trip-1', 'trip-1-chunk-0', 'HTTP 400');
+
+        final manifest = await store.readManifest('trip-1');
+        expect(manifest.chunks.single.uploadStatus, ChunkUploadStatus.rejected);
+        expect(await store.listPendingChunks(), isEmpty);
+        expect(await store.pendingChunkCount('trip-1'), 0);
+
+        await store.deleteTrip('trip-1');
+        expect(await store.listTrips(), isEmpty);
+      });
     });
   }
 

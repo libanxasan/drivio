@@ -132,7 +132,10 @@ class GeolocatorLocationSource implements LocationSource {
     if (_started) return;
     final serviceEnabled = await Geolocator.isLocationServiceEnabled();
     if (!serviceEnabled) {
-      throw const LocationSourceException('Location services are disabled.');
+      throw const LocationSourceException(
+        'Location services are disabled.',
+        kind: LocationSourceErrorKind.serviceDisabled,
+      );
     }
 
     var permission = await Geolocator.checkPermission();
@@ -143,6 +146,9 @@ class GeolocatorLocationSource implements LocationSource {
         permission == LocationPermission.deniedForever) {
       throw LocationSourceException(
         'Location permission is not available: ${permission.name}.',
+        kind: permission == LocationPermission.deniedForever
+            ? LocationSourceErrorKind.permissionDeniedForever
+            : LocationSourceErrorKind.permissionDenied,
       );
     }
     if (background?.requireAlwaysPermission == true &&
@@ -151,6 +157,7 @@ class GeolocatorLocationSource implements LocationSource {
       if (permission != LocationPermission.always) {
         throw const LocationSourceException(
           'Background recording needs "Always" location permission.',
+          kind: LocationSourceErrorKind.backgroundPermissionRequired,
         );
       }
     }
@@ -161,13 +168,17 @@ class GeolocatorLocationSource implements LocationSource {
       (position) {
         if (_controller.isClosed) return;
         final timestamp = position.timestamp.toUtc().millisecondsSinceEpoch;
+        final heading = position.heading.isFinite && position.heading >= 0
+            ? position.heading % 360.0
+            : 0.0;
         _controller.add(
           LocationSample(
             timestampMillis: timestamp,
             latitude: position.latitude,
             longitude: position.longitude,
-            speedMps: position.speed < 0 ? 0 : position.speed,
-            headingDegrees: position.heading < 0 ? 0 : position.heading,
+            speedMps:
+                position.speed.isFinite && position.speed >= 0 ? position.speed : 0,
+            headingDegrees: heading,
             accuracyMeters: position.accuracy,
             altitudeMeters: position.altitude,
             speedAccuracyMps: position.speedAccuracy,
@@ -182,6 +193,14 @@ class GeolocatorLocationSource implements LocationSource {
       },
     );
     _started = true;
+  }
+
+  /// Opens the platform location-services settings screen or the app's
+  /// permission settings screen.
+  static Future<bool> openSettings({bool locationSettings = false}) {
+    return locationSettings
+        ? Geolocator.openLocationSettings()
+        : Geolocator.openAppSettings();
   }
 
   @override
@@ -199,13 +218,44 @@ class GeolocatorLocationSource implements LocationSource {
   }
 }
 
+/// Categorizes common [LocationSourceException] failure modes so UIs can guide
+/// the user to enable services or grant permissions.
+enum LocationSourceErrorKind {
+  /// System location services are turned off.
+  serviceDisabled,
+
+  /// Location permission was denied once and can be requested again.
+  permissionDenied,
+
+  /// Location permission was permanently denied; app settings must be opened.
+  permissionDeniedForever,
+
+  /// Background recording requested "Always" permission, which was not granted.
+  backgroundPermissionRequired,
+
+  /// Uncategorized location failure.
+  other,
+}
+
 /// Location collection failure.
 class LocationSourceException implements Exception {
   /// Creates an exception.
-  const LocationSourceException(this.message);
+  const LocationSourceException(
+    this.message, {
+    this.kind = LocationSourceErrorKind.other,
+  });
 
   /// Error description.
   final String message;
+
+  /// Machine-readable category for UI remediation.
+  final LocationSourceErrorKind kind;
+
+  /// Whether opening OS location or app settings can resolve this error.
+  bool get requiresSettings =>
+      kind == LocationSourceErrorKind.serviceDisabled ||
+      kind == LocationSourceErrorKind.permissionDeniedForever ||
+      kind == LocationSourceErrorKind.backgroundPermissionRequired;
 
   @override
   String toString() => 'LocationSourceException: $message';

@@ -86,8 +86,17 @@ abstract interface class TelemetryStore {
   /// Marks an upload failure.
   Future<void> markFailed(String tripId, String chunkId, String error);
 
+  /// Marks a chunk as permanently rejected (terminal; no longer retried).
+  Future<void> markRejected(String tripId, String chunkId, String error);
+
   /// Deletes a local chunk file while retaining manifest history.
   Future<void> deleteChunkFile(String tripId, String chunkId);
+
+  /// Deletes a trip and all of its local chunk files.
+  Future<void> deleteTrip(String tripId);
+
+  /// Deletes all local trips owned by [userId] and returns the count deleted.
+  Future<int> deleteTripsForUser(String userId);
 
   /// Returns the number of pending chunks for a trip.
   Future<int> pendingChunkCount(String tripId);

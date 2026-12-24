@@ -40,7 +40,7 @@ class SqliteTelemetryStore implements TelemetryStore {
   Database? _database;
   Future<void>? _initializing;
 
-  static const int _schemaVersion = 1;
+  static const int _schemaVersion = 2;
 
   Database get _db {
     final database = _database;
@@ -84,46 +84,53 @@ class SqliteTelemetryStore implements TelemetryStore {
     }
     if (version == _schemaVersion) return;
     _transaction(database, () {
-      database.execute('''
-        CREATE TABLE IF NOT EXISTS trips (
-          trip_id TEXT PRIMARY KEY NOT NULL,
-          user_id TEXT NOT NULL,
-          started_at INTEGER NOT NULL,
-          ended_at INTEGER,
-          schema_version INTEGER NOT NULL,
-          status TEXT NOT NULL,
-          metadata TEXT NOT NULL
-        )''');
-      database.execute('''
-        CREATE TABLE IF NOT EXISTS chunks (
-          trip_id TEXT NOT NULL REFERENCES trips(trip_id) ON DELETE CASCADE,
-          chunk_id TEXT NOT NULL,
-          chunk_index INTEGER NOT NULL,
-          type TEXT NOT NULL,
-          started_at INTEGER NOT NULL,
-          ended_at INTEGER NOT NULL,
-          schema_version INTEGER NOT NULL,
-          payload_format TEXT NOT NULL,
-          byte_size INTEGER NOT NULL,
-          checksum TEXT NOT NULL,
-          upload_status TEXT NOT NULL,
-          retry_count INTEGER NOT NULL DEFAULT 0,
-          last_error TEXT,
-          last_attempt_at INTEGER,
-          payload BLOB,
-          PRIMARY KEY (trip_id, chunk_id)
-        )''');
-      database.execute('''
-        CREATE INDEX IF NOT EXISTS chunks_by_trip_index
-          ON chunks (trip_id, chunk_index)''');
-      database.execute('''
-        CREATE INDEX IF NOT EXISTS chunks_pending
-          ON chunks (trip_id, chunk_index)
-          WHERE upload_status != 'uploaded' AND payload IS NOT NULL''');
-      database.execute('''
-        CREATE INDEX IF NOT EXISTS chunks_by_id ON chunks (chunk_id)''');
-      database.execute('''
-        CREATE INDEX IF NOT EXISTS trips_by_start ON trips (started_at)''');
+      if (version < 1) {
+        database.execute('''
+          CREATE TABLE IF NOT EXISTS trips (
+            trip_id TEXT PRIMARY KEY NOT NULL,
+            user_id TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            ended_at INTEGER,
+            schema_version INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            metadata TEXT NOT NULL
+          )''');
+        database.execute('''
+          CREATE TABLE IF NOT EXISTS chunks (
+            trip_id TEXT NOT NULL REFERENCES trips(trip_id) ON DELETE CASCADE,
+            chunk_id TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            ended_at INTEGER NOT NULL,
+            schema_version INTEGER NOT NULL,
+            payload_format TEXT NOT NULL,
+            byte_size INTEGER NOT NULL,
+            checksum TEXT NOT NULL,
+            upload_status TEXT NOT NULL,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            last_attempt_at INTEGER,
+            payload BLOB,
+            PRIMARY KEY (trip_id, chunk_id)
+          )''');
+        database.execute('''
+          CREATE INDEX IF NOT EXISTS chunks_by_id ON chunks (chunk_id)''');
+        database.execute('''
+          CREATE INDEX IF NOT EXISTS trips_by_start ON trips (started_at)''');
+      }
+      if (version < 2) {
+        database.execute('DROP INDEX IF EXISTS chunks_by_trip_index');
+        database.execute('''
+          CREATE UNIQUE INDEX IF NOT EXISTS chunks_unique_trip_index
+            ON chunks (trip_id, chunk_index)''');
+        database.execute('DROP INDEX IF EXISTS chunks_pending');
+        database.execute('''
+          CREATE INDEX IF NOT EXISTS chunks_pending
+            ON chunks (trip_id, chunk_index)
+            WHERE upload_status NOT IN ('uploaded', 'rejected')
+              AND payload IS NOT NULL''');
+      }
       database.userVersion = _schemaVersion;
     });
   }
@@ -256,11 +263,25 @@ class SqliteTelemetryStore implements TelemetryStore {
     Uint8List? payload,
   ) {
     _db.execute(
-      '''INSERT OR REPLACE INTO chunks
+      '''INSERT INTO chunks
          (trip_id, chunk_id, chunk_index, type, started_at, ended_at,
           schema_version, payload_format, byte_size, checksum, upload_status,
           retry_count, last_error, last_attempt_at, payload)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (trip_id, chunk_id) DO UPDATE SET
+           chunk_index = excluded.chunk_index,
+           type = excluded.type,
+           started_at = excluded.started_at,
+           ended_at = excluded.ended_at,
+           schema_version = excluded.schema_version,
+           payload_format = excluded.payload_format,
+           byte_size = excluded.byte_size,
+           checksum = excluded.checksum,
+           upload_status = excluded.upload_status,
+           retry_count = excluded.retry_count,
+           last_error = excluded.last_error,
+           last_attempt_at = excluded.last_attempt_at,
+           payload = excluded.payload''',
       <Object?>[
         tripId,
         chunk.chunkId,
@@ -283,6 +304,12 @@ class SqliteTelemetryStore implements TelemetryStore {
 
   static String _relativePath(String tripId, String chunkId) =>
       'sqlite/$tripId/$chunkId';
+
+  static const String _chunkMetadataColumns =
+      '''trip_id, chunk_id, chunk_index, type, started_at, ended_at,
+         schema_version, payload_format, byte_size, checksum, upload_status,
+         retry_count, last_error, last_attempt_at,
+         payload IS NULL AS payload_deleted''';
 
   @override
   Future<void> closeTrip({
@@ -321,7 +348,7 @@ class SqliteTelemetryStore implements TelemetryStore {
     final row = _tripRow(tripId);
     final chunks = _db
         .select(
-          '''SELECT * FROM chunks WHERE trip_id = ?
+          '''SELECT $_chunkMetadataColumns FROM chunks WHERE trip_id = ?
              ORDER BY chunk_index''',
           <Object?>[tripId],
         )
@@ -334,7 +361,7 @@ class SqliteTelemetryStore implements TelemetryStore {
   Future<List<TripManifest>> listTrips() async {
     final chunksByTrip = <String, List<StoredTelemetryChunk>>{};
     for (final row in _db.select(
-      'SELECT * FROM chunks ORDER BY trip_id, chunk_index',
+      'SELECT $_chunkMetadataColumns FROM chunks ORDER BY trip_id, chunk_index',
     )) {
       (chunksByTrip[row['trip_id'] as String] ??= <StoredTelemetryChunk>[])
           .add(_chunkFromRow(row));
@@ -357,10 +384,12 @@ class SqliteTelemetryStore implements TelemetryStore {
       SELECT c.trip_id, c.chunk_id, c.chunk_index, c.type, c.started_at,
              c.ended_at, c.schema_version, c.payload_format, c.byte_size,
              c.checksum, c.upload_status, c.retry_count, c.last_error,
-             c.last_attempt_at, t.user_id, t.metadata
+             c.last_attempt_at, c.payload IS NULL AS payload_deleted,
+             t.user_id, t.metadata
       FROM chunks c
       JOIN trips t ON t.trip_id = c.trip_id
-      WHERE c.upload_status != 'uploaded' AND c.payload IS NOT NULL
+      WHERE c.upload_status NOT IN ('uploaded', 'rejected')
+        AND c.payload IS NOT NULL
       ORDER BY c.trip_id, c.chunk_index''');
     return rows.map((row) {
       final tripId = row['trip_id'] as String;
@@ -423,7 +452,18 @@ class SqliteTelemetryStore implements TelemetryStore {
     );
   }
 
-  /// Uploaded chunks keep their state, matching [FileTelemetryStore].
+  @override
+  Future<void> markRejected(String tripId, String chunkId, String error) async {
+    _updateStatus(
+      tripId,
+      chunkId,
+      '''upload_status = 'rejected', retry_count = retry_count + 1,
+         last_error = ?, last_attempt_at = ?''',
+      <Object?>[error, DateTime.now().millisecondsSinceEpoch],
+    );
+  }
+
+  /// Uploaded and rejected chunks keep their terminal state, matching [FileTelemetryStore].
   void _updateStatus(
     String tripId,
     String chunkId,
@@ -432,7 +472,8 @@ class SqliteTelemetryStore implements TelemetryStore {
   ) {
     _db.execute(
       '''UPDATE chunks SET $assignments
-         WHERE trip_id = ? AND chunk_id = ? AND upload_status != 'uploaded' ''',
+         WHERE trip_id = ? AND chunk_id = ?
+           AND upload_status NOT IN ('uploaded', 'rejected') ''',
       <Object?>[...parameters, tripId, chunkId],
     );
   }
@@ -446,10 +487,32 @@ class SqliteTelemetryStore implements TelemetryStore {
   }
 
   @override
+  Future<void> deleteTrip(String tripId) async {
+    _db.execute(
+      'DELETE FROM trips WHERE trip_id = ?',
+      <Object?>[tripId],
+    );
+  }
+
+  @override
+  Future<int> deleteTripsForUser(String userId) async {
+    final before = _db.select(
+      'SELECT COUNT(*) AS count FROM trips WHERE user_id = ?',
+      <Object?>[userId],
+    ).first['count'] as int;
+    if (before == 0) return 0;
+    _db.execute(
+      'DELETE FROM trips WHERE user_id = ?',
+      <Object?>[userId],
+    );
+    return before;
+  }
+
+  @override
   Future<int> pendingChunkCount(String tripId) async {
     final rows = _db.select(
       '''SELECT COUNT(*) AS count FROM chunks
-         WHERE trip_id = ? AND upload_status != 'uploaded' ''',
+         WHERE trip_id = ? AND upload_status NOT IN ('uploaded', 'rejected') ''',
       <Object?>[tripId],
     );
     return rows.first['count'] as int;
@@ -536,6 +599,7 @@ class SqliteTelemetryStore implements TelemetryStore {
   }
 
   static StoredTelemetryChunk _chunkFromRow(Row row) {
+    final deleted = row['payload_deleted'];
     return StoredTelemetryChunk(
       chunkId: row['chunk_id'] as String,
       chunkIndex: row['chunk_index'] as int,
@@ -555,6 +619,7 @@ class SqliteTelemetryStore implements TelemetryStore {
       retryCount: row['retry_count'] as int,
       lastError: row['last_error'] as String?,
       lastAttemptAtMillis: row['last_attempt_at'] as int?,
+      payloadDeleted: deleted == 1 || deleted == true,
     );
   }
 }

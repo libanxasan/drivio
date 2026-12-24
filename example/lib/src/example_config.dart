@@ -59,9 +59,10 @@ class ExampleConfig {
       uploadsEnabled ? ConvexSession(convexUrl) : null;
 
   /// The archive upload client for [session].
-  TelemetryBackendClient createBackend(ConvexSession session) =>
+  HttpTelemetryBackendClient createBackend(ConvexSession session) =>
       HttpTelemetryBackendClient(
         endpoint: Uri.parse('$siteUrl/v1/telemetry/chunks'),
         authorizationTokenProvider: session.token,
+        refreshAuthorizationToken: session.forceRefreshToken,
       );
 }

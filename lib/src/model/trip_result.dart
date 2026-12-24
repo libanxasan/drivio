@@ -13,6 +13,7 @@ class TelemetryTripResult {
     required this.eventCount,
     required this.chunkCount,
     required this.pendingUploadCount,
+    this.outOfOrderSampleCount = 0,
     this.osrmMatch,
     this.routeProcessingError,
   });
@@ -43,6 +44,10 @@ class TelemetryTripResult {
 
   /// Chunks still waiting for backend acknowledgement.
   final int pendingUploadCount;
+
+  /// Number of arriving location or motion samples whose timestamps regressed
+  /// relative to the preceding sample during the trip.
+  final int outOfOrderSampleCount;
 
   /// Optional post-trip OSRM Match result.
   final OsrmMatchResult? osrmMatch;

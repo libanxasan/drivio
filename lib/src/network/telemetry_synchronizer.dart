@@ -17,6 +17,7 @@ class TelemetrySyncResult {
     required this.attempted,
     required this.uploaded,
     required this.failed,
+    this.rejected = 0,
     this.cleanupFailed = 0,
     this.deferred = 0,
     this.remaining = 0,
@@ -29,8 +30,11 @@ class TelemetrySyncResult {
   /// Chunks acknowledged.
   final int uploaded;
 
-  /// Chunks whose upload or local acknowledgement failed.
+  /// Chunks whose upload or local acknowledgement failed transiently.
   final int failed;
+
+  /// Chunks moved to the terminal [ChunkUploadStatus.rejected] state.
+  final int rejected;
 
   /// Acknowledged chunks whose local file could not be removed.
   final int cleanupFailed;
@@ -42,11 +46,11 @@ class TelemetrySyncResult {
   /// budget, or an interrupted pass.
   final int remaining;
 
-  /// Whether the pass stopped early after a connectivity or server
-  /// availability failure.
+  /// Whether the pass stopped early after a connectivity, authentication, or
+  /// server availability failure.
   final bool interrupted;
 
-  /// Whether every due chunk was uploaded.
+  /// Whether every due chunk was uploaded without failure or interruption.
   bool get isComplete => failed == 0 && remaining == 0 && !interrupted;
 }
 
@@ -77,12 +81,12 @@ class TelemetrySynchronizer {
   /// Whether acknowledged event evidence is removed locally.
   final bool deleteUploadedEventEvidence;
 
-  /// Backoff applied to chunks whose last upload failed.
+  /// Backoff and retry limits applied to chunks whose last upload failed.
   final UploadRetryPolicy retryPolicy;
 
-  /// Ends the pass after a network failure, a timeout, or an HTTP 429 or
+  /// Ends the pass after a network failure, a timeout, an HTTP 401, 429, or
   /// 503 response, instead of trying every remaining chunk against a backend
-  /// that cannot be reached.
+  /// that cannot accept them.
   final bool stopOnUnavailable;
 
   /// Wall clock in milliseconds, replaceable in tests.
@@ -111,7 +115,27 @@ class TelemetrySynchronizer {
     await store.initialize();
     final pending = await store.listPendingChunks();
     final now = clock();
-    final due = pending
+
+    var rejected = 0;
+    final active = <PendingTelemetryChunk>[];
+    for (final item in pending) {
+      if (retryPolicy.isExhausted(item.chunk, now)) {
+        try {
+          await store.markRejected(
+            item.tripId,
+            item.chunk.chunkId,
+            item.chunk.lastError ?? 'Upload retry budget or maximum age exceeded.',
+          );
+          rejected++;
+        } catch (_) {
+          active.add(item);
+        }
+        continue;
+      }
+      active.add(item);
+    }
+
+    final due = active
         .where((item) => retryPolicy.isDue(item.chunk, now))
         .toList(growable: false);
     final selected = maximumChunks == null
@@ -138,6 +162,34 @@ class TelemetrySynchronizer {
         }
         await store.markUploaded(item.tripId, item.chunk.chunkId);
       } catch (error) {
+        if (_isAuthFailure(error)) {
+          // Do not burn the chunk's retry budget on an expired credential.
+          failed++;
+          if (stopOnUnavailable) {
+            interrupted = true;
+            break;
+          }
+          continue;
+        }
+        final permanent = _isPermanentClientError(error) ||
+            retryPolicy.isExhausted(
+              item.chunk,
+              clock(),
+              additionalFailures: 1,
+            );
+        if (permanent) {
+          rejected++;
+          try {
+            await store.markRejected(
+              item.tripId,
+              item.chunk.chunkId,
+              error.toString(),
+            );
+          } catch (_) {
+            // Recording rejection is best-effort.
+          }
+          continue;
+        }
         failed++;
         try {
           await store.markFailed(
@@ -170,11 +222,23 @@ class TelemetrySynchronizer {
       attempted: attempted,
       uploaded: uploaded,
       failed: failed,
+      rejected: rejected,
       cleanupFailed: cleanupFailed,
-      deferred: pending.length - due.length,
+      deferred: active.length - due.length,
       remaining: due.length - attempted,
       interrupted: interrupted,
     );
+  }
+
+  static bool _isAuthFailure(Object error) {
+    return error is TelemetryUploadException && error.statusCode == 401;
+  }
+
+  static bool _isPermanentClientError(Object error) {
+    if (error is! TelemetryUploadException) return false;
+    return error.statusCode == 400 ||
+        error.statusCode == 413 ||
+        error.statusCode == 422;
   }
 
   static bool _isUnavailable(Object error) {

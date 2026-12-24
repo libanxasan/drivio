@@ -50,6 +50,8 @@ class TripScreen extends StatelessWidget {
               children: <Widget>[
                 if (controller.recovered.isNotEmpty)
                   _RecoveredNotice(controller: controller),
+                if (controller.recorderError != null)
+                  _RecorderWarningNotice(controller: controller),
                 _RecordingCard(controller: controller),
                 if (controller.lastTrip != null && !controller.isRecording)
                   _LastTripCard(trip: controller.lastTrip!),
@@ -80,6 +82,37 @@ class TripScreen extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _RecorderWarningNotice extends StatelessWidget {
+  const _RecorderWarningNotice({required this.controller});
+
+  final TripController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      color: scheme.errorContainer,
+      child: ListTile(
+        leading: Icon(Icons.warning_amber_rounded, color: scheme.onErrorContainer),
+        title: Text(
+          'Recorder warning',
+          style: TextStyle(color: scheme.onErrorContainer),
+        ),
+        subtitle: Text(
+          controller.recorderError!,
+          style: TextStyle(color: scheme.onErrorContainer),
+        ),
+        trailing: IconButton(
+          tooltip: 'Dismiss warning',
+          icon: const Icon(Icons.close),
+          color: scheme.onErrorContainer,
+          onPressed: controller.dismissRecorderError,
+        ),
+      ),
     );
   }
 }
@@ -219,6 +252,14 @@ class _RecordingCard extends StatelessWidget {
                 controller.error!,
                 style: TextStyle(color: theme.colorScheme.error),
               ),
+              if (controller.needsLocationSettings) ...<Widget>[
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: controller.openLocationSettings,
+                  icon: const Icon(Icons.settings),
+                  label: const Text('Open settings'),
+                ),
+              ],
             ],
             if (controller.isRecording) ...<Widget>[
               const SizedBox(height: 8),
@@ -384,6 +425,13 @@ class _UploadsCard extends StatelessWidget {
   static String _describeSync(TelemetrySyncResult result, DateTime at) {
     final when = _formatTime(at);
     if (result.interrupted) return 'Offline or server busy at $when';
+    if (result.rejected > 0 && result.failed > 0) {
+      return '${result.uploaded} uploaded, ${result.failed} failed, '
+          '${result.rejected} rejected at $when';
+    }
+    if (result.rejected > 0) {
+      return '${result.uploaded} uploaded, ${result.rejected} rejected at $when';
+    }
     if (result.failed > 0) {
       return '${result.uploaded} uploaded, ${result.failed} failed at $when';
     }
@@ -404,7 +452,11 @@ class _TripTile extends StatelessWidget {
     final ended = trip.endedAtMillis;
     final distance = trip.metadata['rawGpsDistanceMeters'];
     final pending = trip.chunks
-        .where((chunk) => chunk.uploadStatus != ChunkUploadStatus.uploaded)
+        .where(
+          (chunk) =>
+              chunk.uploadStatus != ChunkUploadStatus.uploaded &&
+              chunk.uploadStatus != ChunkUploadStatus.rejected,
+        )
         .length;
     final recovered = trip.metadata['recovered'] == true;
     final details = <String>[
